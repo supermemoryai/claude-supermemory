@@ -460,6 +460,91 @@ describe('session-start hook', () => {
     assert.equal(state.context.status, 'ready');
     assert.equal(state.context.memoryItemsLoaded, 2);
   });
+
+  test('clears recall dedupe state on compact and clear so wiped memories can re-surface', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          profile: { static: ['Uses Bun'], dynamic: [] },
+          searchResults: {
+            results: [{ memory: 'Chose Drizzle over Prisma', similarity: 0.85 }],
+          },
+        }),
+      );
+    });
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url };
+
+    for (const source of ['compact', 'clear']) {
+      const sessionId = `sess-${source}`;
+      const promptInput = {
+        session_id: sessionId,
+        cwd: repo,
+        prompt: 'continue the database migration work',
+      };
+
+      const first = JSON.parse((await runHook('recall-directive.js', promptInput, env)).stdout);
+      assert.match(first.hookSpecificOutput.additionalContext, /Chose Drizzle over Prisma/);
+
+      const duplicate = JSON.parse((await runHook('recall-directive.js', promptInput, env)).stdout);
+      assert.equal(duplicate.hookSpecificOutput, undefined);
+
+      const reset = await runHook(
+        'session-start.js',
+        { session_id: sessionId, cwd: repo, source },
+        env,
+      );
+      assert.equal(reset.code, 0);
+
+      const afterReset = JSON.parse((await runHook('recall-directive.js', promptInput, env)).stdout);
+      assert.match(afterReset.hookSpecificOutput.additionalContext, /Chose Drizzle over Prisma/);
+    }
+  });
+
+  test('keeps recall dedupe state on resume so existing history is not re-injected', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          profile: { static: [], dynamic: [] },
+          searchResults: {
+            results: [{ memory: 'Chose Drizzle over Prisma', similarity: 0.85 }],
+          },
+        }),
+      );
+    });
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url };
+    const promptInput = {
+      session_id: 'sess-resume',
+      cwd: repo,
+      prompt: 'continue the database migration work',
+    };
+
+    const first = JSON.parse((await runHook('recall-directive.js', promptInput, env)).stdout);
+    assert.match(first.hookSpecificOutput.additionalContext, /Chose Drizzle over Prisma/);
+
+    const resumed = await runHook(
+      'session-start.js',
+      { session_id: 'sess-resume', cwd: repo, source: 'resume' },
+      env,
+    );
+    assert.equal(resumed.code, 0);
+
+    const afterResume = JSON.parse((await runHook('recall-directive.js', promptInput, env)).stdout);
+    assert.equal(afterResume.hookSpecificOutput, undefined);
+  });
 });
 
 describe('transcript turn boundaries', () => {

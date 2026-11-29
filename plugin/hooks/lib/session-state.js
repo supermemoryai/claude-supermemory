@@ -170,9 +170,22 @@ function clearCaptureNotice() {
   } catch {}
 }
 
+// Compaction and /clear drop prior turns from the model context while keeping
+// the session_id, so seen-recall markers must reset or repeats stay hidden.
+function clearRecallState(sessionId) {
+  const sessionDir = getSessionDir(sessionId);
+  if (!sessionDir) return;
+  for (const file of ['recalled.json', 'discovery.json']) {
+    try {
+      fs.unlinkSync(path.join(sessionDir, file));
+    } catch {}
+  }
+}
+
 module.exports = {
   atomicWriteJson,
   clearCaptureNotice,
+  clearRecallState,
   getSessionDir,
   pruneState,
   readCaptureNotice,
