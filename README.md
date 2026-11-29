@@ -202,6 +202,7 @@ For swarms that replay one task across many sessions, two local indexes in
 | `SUPERMEMORY_MCP_URL` | Override the hosted MCP endpoint (default `https://mcp.supermemory.ai/mcp`). |
 | `SUPERMEMORY_AUTH_URL` | Override the browser-auth base URL. |
 | `SUPERMEMORY_REPO_TAG` | Project-scope override; used when no project scope setting is set. |
+| `SUPERMEMORY_PERSONAL_NAMESPACE` | Optional cross-repo personal namespace read alongside the project container on `SessionStart` and prompt recall (default: unset). |
 | `SUPERMEMORY_ISOLATE_WORKTREES` | Set to `true` to key the project container on the worktree path instead of the Git remote. |
 | `SUPERMEMORY_DEBUG` | Set to `true` to enable debug logging. |
 | `SUPERMEMORY_CAPTURE_SUBAGENTS` | `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`; overrides `captureSubagents`. |
@@ -225,6 +226,7 @@ For swarms that replay one task across many sessions, two local indexes in
 | Option | Description |
 | --- | --- |
 | `maxProfileItems` | Max memories in context (default: 5). |
+| `personalNamespace` | Optional cross-repo personal namespace to load and search in parallel alongside the project container (default: `null`; can be overridden per repo or via `SUPERMEMORY_PERSONAL_NAMESPACE`). |
 | `recallDirective` | Set to switch prompt recall from direct hook search to an advisory instruction Claude reasons over. |
 | `signalExtraction` | Only capture important turns (default: false). Legacy API only; v5 sends the whole session. |
 | `signalKeywords` | Keywords that trigger capture. |
