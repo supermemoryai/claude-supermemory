@@ -13,6 +13,7 @@ const {
   getAuthToken,
   getBaseUrl,
   getApiVersion,
+  getPersonalNamespace,
   debugLog,
   getRecallConfig,
 } = require('./lib/settings');
@@ -115,6 +116,21 @@ Worth a call when the user refers to past decisions, earlier sessions, or says
 </supermemory-recall>`;
 }
 
+function mergeRecallResults(repoHits, personalHits) {
+  return [
+    ...repoHits.map((r, idx) => ({ r, sourceRank: 0, idx })),
+    ...personalHits.map((r, idx) => ({ r, sourceRank: 1, idx })),
+  ]
+    .sort((a, b) => {
+      const aSim = Number.isFinite(a.r?.similarity) ? a.r.similarity : -1;
+      const bSim = Number.isFinite(b.r?.similarity) ? b.r.similarity : -1;
+      if (aSim !== bSim) return bSim - aSim;
+      if (a.sourceRank !== b.sourceRank) return a.sourceRank - b.sourceRank;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.r);
+}
+
 function formatRecall(results, namespace) {
   const lines = results.map((r) => {
     const text = resultText(r).replace(/\s+/g, ' ').slice(0, MAX_RESULT_CHARS);
@@ -173,7 +189,17 @@ async function main() {
       return;
     }
     const baseUrl = getBaseUrl(cwd, projectConfig);
-    const cacheScope = [baseUrl, apiKey, namespace].join('\n');
+    const personalNamespace = getPersonalNamespace(
+      cwd,
+      projectConfig,
+      namespace,
+    );
+    const cacheScope = [
+      baseUrl,
+      apiKey,
+      namespace,
+      personalNamespace || '',
+    ].join('\n');
 
     let results = settings.dedupeRecallQueries
       ? cachedRecall(cacheScope, query, input.session_id)
@@ -181,13 +207,55 @@ async function main() {
     if (results) {
       debugLog(settings, 'Recall served from the recent-query cache');
     } else {
-      const response = await searchMemories(baseUrl, apiKey, namespace, query, {
+      const searchOpts = {
         timeoutMs: Math.max(
           1,
           SEARCH_TIMEOUT_MS - (Date.now() - requestStarted),
         ),
         apiVersion: getApiVersion(cwd, projectConfig),
-      });
+      };
+      let response;
+      if (!personalNamespace) {
+        response = await searchMemories(
+          baseUrl,
+          apiKey,
+          namespace,
+          query,
+          searchOpts,
+        );
+      } else {
+        const [repoOutcome, personalOutcome] = await Promise.allSettled([
+          searchMemories(baseUrl, apiKey, namespace, query, searchOpts),
+          searchMemories(baseUrl, apiKey, personalNamespace, query, searchOpts),
+        ]);
+        if (
+          repoOutcome.status === 'rejected' &&
+          personalOutcome.status === 'rejected'
+        ) {
+          throw repoOutcome.reason;
+        }
+        if (repoOutcome.status === 'rejected') {
+          debugLog(settings, 'Repo recall failed; using personal namespace', {
+            error: getUserFriendlyError(repoOutcome.reason),
+          });
+        }
+        if (personalOutcome.status === 'rejected') {
+          debugLog(settings, 'Personal recall failed', {
+            personalNamespace,
+            error: getUserFriendlyError(personalOutcome.reason),
+          });
+        }
+        const repoHits =
+          repoOutcome.status === 'fulfilled' && Array.isArray(repoOutcome.value)
+            ? repoOutcome.value
+            : [];
+        const personalHits =
+          personalOutcome.status === 'fulfilled' &&
+          Array.isArray(personalOutcome.value)
+            ? personalOutcome.value
+            : [];
+        response = mergeRecallResults(repoHits, personalHits);
+      }
 
       const batchHashes = new Set();
       results = (response || [])

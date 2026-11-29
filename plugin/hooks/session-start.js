@@ -11,6 +11,7 @@ const {
   getBaseUrl,
   getMcpUrl,
   getApiVersion,
+  getPersonalNamespace,
   debugLog,
 } = require('./lib/settings');
 const { BRAND, MARK, bold, gray } = require('./lib/colors');
@@ -105,15 +106,46 @@ function welcomeBackNotice(namespace) {
   }
 }
 
-function formatContext(profileResult, maxItems, namespace, projectName) {
-  const profileText = (items) =>
+function normalizeMemoryKey(text) {
+  return text.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function formatContext(
+  profileResult,
+  maxItems,
+  namespace,
+  projectName,
+  personalProfileResult = null,
+  personalNamespace = null,
+) {
+  const profileText = (items, limit = maxItems) =>
     (items || [])
       .map((item) => (typeof item === 'string' ? item : item?.memory))
       .filter((text) => typeof text === 'string' && text.trim())
-      .slice(0, maxItems);
+      .slice(0, limit);
   const statics = profileText(profileResult?.profile?.static);
   const dynamics = profileText(profileResult?.profile?.dynamic);
-  if (statics.length === 0 && dynamics.length === 0) return null;
+
+  const seen = new Set(
+    [...statics, ...dynamics].map((text) => normalizeMemoryKey(text)),
+  );
+  const personalItems = [];
+  if (personalProfileResult) {
+    const candidates = [
+      ...profileText(personalProfileResult?.profile?.static, Infinity),
+      ...profileText(personalProfileResult?.profile?.dynamic, Infinity),
+    ];
+    for (const item of candidates) {
+      if (personalItems.length >= maxItems) break;
+      const key = normalizeMemoryKey(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      personalItems.push(item);
+    }
+  }
+
+  const loaded = statics.length + dynamics.length + personalItems.length;
+  if (loaded === 0) return { context: null, loaded: 0 };
 
   const sections = [];
   if (statics.length > 0) {
@@ -126,13 +158,26 @@ function formatContext(profileResult, maxItems, namespace, projectName) {
       `## Recent Context\n${dynamics.map((f) => `- ◪ ${f}`).join('\n')}`,
     );
   }
+  if (personalItems.length > 0) {
+    sections.push(
+      `## Personal Profile (Cross-Repo)\n${personalItems.map((f) => `- ◪ ${f}`).join('\n')}`,
+    );
+  }
 
-  return `<supermemory-context>
+  const containerLines = [`This project's memory container: ${namespace}`];
+  if (personalNamespace && personalItems.length > 0) {
+    containerLines.push(`Personal memory container: ${personalNamespace}`);
+  }
+
+  return {
+    loaded,
+    context: `<supermemory-context>
 Recalled memory for this project (${projectName}). Every line marked ◪ comes from supermemory — when citing one, keep the mark and phrase it naturally (e.g. "◪ last week you told me about X"). If you name the source, say "from supermemory" — never "from memory".
-This project's memory container: ${namespace}
+${containerLines.join('\n')}
 
 ${sections.join('\n\n')}
-</supermemory-context>`;
+</supermemory-context>`,
+  };
 }
 
 // Stop is async and exits 0, so a failed save only reaches the user here.
@@ -216,42 +261,51 @@ Or set the SUPERMEMORY_CC_API_KEY environment variable.
     }
 
     const baseUrl = getBaseUrl(cwd, projectConfig);
+    const apiVersion = getApiVersion(cwd, projectConfig);
+    const personalNamespace = getPersonalNamespace(
+      cwd,
+      projectConfig,
+      namespace,
+    );
 
     let profileResult = null;
+    let personalProfileResult = null;
     let apiError = null;
-    try {
-      profileResult = await getProfile(
-        baseUrl,
-        apiKey,
-        namespace,
-        projectName,
-        {
-          apiVersion: getApiVersion(cwd, projectConfig),
-        },
-      );
-    } catch (err) {
+    const [repoOutcome, personalOutcome] = await Promise.allSettled([
+      getProfile(baseUrl, apiKey, namespace, projectName, { apiVersion }),
+      personalNamespace
+        ? getProfile(baseUrl, apiKey, personalNamespace, projectName, {
+            apiVersion,
+          })
+        : Promise.resolve(null),
+    ]);
+    if (repoOutcome.status === 'fulfilled') {
+      profileResult = repoOutcome.value;
+    } else {
+      const err = repoOutcome.reason;
       if ((err?.status ?? err?.statusCode) !== 404)
         apiError = getUserFriendlyError(err);
       debugLog(settings, 'Profile fetch failed', {
         error: getUserFriendlyError(err),
       });
     }
+    if (personalOutcome.status === 'fulfilled') {
+      personalProfileResult = personalOutcome.value;
+    } else {
+      debugLog(settings, 'Personal profile fetch failed', {
+        personalNamespace,
+        error: getUserFriendlyError(personalOutcome.reason),
+      });
+    }
 
-    const context = formatContext(
+    const { context, loaded } = formatContext(
       profileResult,
       settings.maxProfileItems,
       namespace,
       projectName,
+      personalProfileResult,
+      personalNamespace,
     );
-    const loaded =
-      Math.min(
-        profileResult?.profile?.static?.length || 0,
-        settings.maxProfileItems,
-      ) +
-      Math.min(
-        profileResult?.profile?.dynamic?.length || 0,
-        settings.maxProfileItems,
-      );
 
     writeState(sessionId, 'context', {
       status: apiError ? 'error' : 'ready',

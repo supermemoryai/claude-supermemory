@@ -11,6 +11,7 @@ const SETTINGS_FILE = path.join(SETTINGS_DIR, 'settings.json');
 const DEFAULT_SETTINGS = {
   includeTools: [],
   maxProfileItems: 5,
+  personalNamespace: null,
   debug: false,
   injectProfile: true,
   recallDirective: null,
@@ -228,6 +229,21 @@ function getRecallConfig(cwd) {
   };
 }
 
+function getPersonalNamespace(cwd, projectConfig, repoNamespace) {
+  const settings = loadSettings();
+  projectConfig = projectConfig || loadProjectConfig(cwd || process.cwd());
+  const raw =
+    process.env.SUPERMEMORY_PERSONAL_NAMESPACE !== undefined
+      ? process.env.SUPERMEMORY_PERSONAL_NAMESPACE
+      : projectConfig?.personalNamespace !== undefined
+        ? projectConfig.personalNamespace
+        : settings.personalNamespace;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || (repoNamespace && trimmed === repoNamespace)) return null;
+  return trimmed;
+}
+
 module.exports = {
   SETTINGS_DIR,
   SETTINGS_FILE,
@@ -243,4 +259,5 @@ module.exports = {
   shouldIncludeTool,
   getSignalConfig,
   getRecallConfig,
+  getPersonalNamespace,
 };

@@ -354,6 +354,99 @@ describe('recall-directive hook', () => {
     );
     assert.equal(JSON.parse(stdout).hookSpecificOutput.additionalContext, 'CUSTOM DIRECTIVE');
   });
+
+  test('searches personalNamespace in parallel with repo namespace and merges deduped hits', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    writeFileSync(
+      join(home, '.supermemory-claude', 'settings.json'),
+      JSON.stringify({ personalNamespace: 'personal_dev' }),
+    );
+    const stub = await startStubServer(t, (record, res) => {
+      const body = JSON.parse(record.body);
+      res.setHeader('Content-Type', 'application/json');
+      if (body.containerTag === 'personal_dev') {
+        res.end(
+          JSON.stringify({
+            searchResults: {
+              results: [
+                { memory: 'Always prefer pnpm over npm', similarity: 0.91 },
+                { memory: 'Chose Drizzle over Prisma', similarity: 0.78 },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          searchResults: {
+            results: [{ memory: 'Chose Drizzle over Prisma', similarity: 0.84 }],
+          },
+        }),
+      );
+    });
+
+    const { code, stdout } = await runHook(
+      'recall-directive.js',
+      { session_id: 's-personal-recall', cwd: repo, prompt: 'set up package scripts and database' },
+      { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url },
+    );
+    assert.equal(code, 0);
+    const output = JSON.parse(stdout);
+    const context = output.hookSpecificOutput.additionalContext;
+    assert.equal(stub.requests.length, 2);
+    const tags = stub.requests.map((r) => JSON.parse(r.body).containerTag).sort();
+    assert.ok(tags.includes('personal_dev'));
+    assert.ok(tags.some((tag) => tag.startsWith('repo_example_project__')));
+    assert.match(context, /Always prefer pnpm over npm/);
+    assert.match(context, /Chose Drizzle over Prisma/);
+    assert.equal(context.match(/Chose Drizzle over Prisma/g).length, 1);
+    assert.ok(context.indexOf('Always prefer pnpm over npm') < context.indexOf('Chose Drizzle over Prisma'));
+  });
+
+  test('fails open when personalNamespace recall fails while repo recall succeeds', async (t) => {
+    const { repo, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    const stub = await startStubServer(t, (record, res) => {
+      const body = JSON.parse(record.body);
+      if (body.containerTag === 'personal_missing') {
+        res.statusCode = 404;
+        res.end('not found');
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(
+        JSON.stringify({
+          searchResults: {
+            results: [{ memory: 'Repo uses strict TypeScript', similarity: 0.85 }],
+          },
+        }),
+      );
+    });
+
+    const { code, stdout } = await runHook(
+      'recall-directive.js',
+      { session_id: 's-personal-404', cwd: repo, prompt: 'check compiler settings for this repo' },
+      {
+        HOME: home,
+        USERPROFILE: home,
+        SUPERMEMORY_API_URL: stub.url,
+        SUPERMEMORY_PERSONAL_NAMESPACE: 'personal_missing',
+      },
+    );
+    assert.equal(code, 0);
+    const output = JSON.parse(stdout);
+    assert.match(output.hookSpecificOutput.additionalContext, /Repo uses strict TypeScript/);
+  });
 });
 
 describe('stdin handling', () => {
@@ -459,6 +552,83 @@ describe('session-start hook', () => {
     });
     assert.equal(state.context.status, 'ready');
     assert.equal(state.context.memoryItemsLoaded, 2);
+  });
+
+  test('loads personalNamespace profile alongside empty or populated repos and dedupes overlaps', async (t) => {
+    const { repo, git, home } = makeRepo(t);
+    mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+    writeFileSync(
+      join(home, '.supermemory-claude', 'credentials.json'),
+      JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }),
+    );
+    writeFileSync(
+      join(home, '.supermemory-claude', 'settings.json'),
+      JSON.stringify({ personalNamespace: 'personal_dev' }),
+    );
+    let repoStatic = [];
+    const stub = await startStubServer(t, (record, res) => {
+      const body = JSON.parse(record.body);
+      res.setHeader('Content-Type', 'application/json');
+      if (body.containerTag === 'personal_dev') {
+        res.end(
+          JSON.stringify({
+            profile: {
+              static: ['Uses Bun', 'Prefers explicit error types over silent fallbacks'],
+              dynamic: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ profile: { static: repoStatic, dynamic: [] } }));
+    });
+
+    const emptyRepoRun = JSON.parse(
+      (
+        await runHook(
+          'session-start.js',
+          { session_id: 'sess-personal-1', cwd: repo },
+          { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url },
+        )
+      ).stdout,
+    );
+    const ctx1 = emptyRepoRun.hookSpecificOutput.additionalContext;
+    assert.match(ctx1, /## Personal Profile \(Cross-Repo\)/);
+    assert.match(ctx1, /Personal memory container: personal_dev/);
+    assert.match(ctx1, /Uses Bun/);
+    assert.match(ctx1, /Prefers explicit error types/);
+    assert.match(plain(emptyRepoRun.systemMessage), /◪ supermemory · 2 memories loaded/);
+
+    repoStatic = ['Uses Bun'];
+    const dedupeRun = JSON.parse(
+      (
+        await runHook(
+          'session-start.js',
+          { session_id: 'sess-personal-2', cwd: repo },
+          { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url },
+        )
+      ).stdout,
+    );
+    const ctx2 = dedupeRun.hookSpecificOutput.additionalContext;
+    assert.equal(ctx2.match(/Uses Bun/g).length, 1);
+    assert.match(ctx2, /Prefers explicit error types/);
+    assert.match(plain(dedupeRun.systemMessage), /◪ supermemory · 2 memories loaded/);
+
+    const configDir = join(git(['rev-parse', '--show-toplevel']), '.claude', '.supermemory-claude');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ personalNamespace: null }));
+    const beforeOptOut = stub.requests.length;
+    const optOutRun = JSON.parse(
+      (
+        await runHook(
+          'session-start.js',
+          { session_id: 'sess-personal-3', cwd: repo },
+          { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url },
+        )
+      ).stdout,
+    );
+    assert.equal(stub.requests.length - beforeOptOut, 1);
+    assert.doesNotMatch(optOutRun.hookSpecificOutput.additionalContext, /Personal Profile/);
   });
 });
 
