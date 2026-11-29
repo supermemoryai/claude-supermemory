@@ -20,6 +20,7 @@ const { getUserFriendlyError } = require('./lib/error-helpers');
 const { LAST_SESSION_FILE } = require('./lib/last-session');
 const { getSkipReason } = require('./lib/session-scope');
 const {
+  clearRecallState,
   pruneState,
   readCaptureNotice,
   writeState,
@@ -170,6 +171,10 @@ async function main() {
     }
     sessionId = input.session_id;
     const cwd = input.cwd || process.cwd();
+
+    if (input.source === 'compact' || input.source === 'clear') {
+      clearRecallState(sessionId);
+    }
 
     const statuslineCleanupNotice = removeLegacyStatusline();
     pruneState();
