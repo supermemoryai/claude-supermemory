@@ -15,4 +15,4 @@ Report the user's Supermemory status:
 2. Call the `whoAmI` MCP tool if the supermemory MCP server is connected, and say whether the MCP path works too.
 3. Report: authenticated, not authenticated, or unknown as the probe actually establishes, key source, the active project namespace, API reachability (with the probe's HTTP status), and MCP reachability.
 
-If no key was found, tell the user a new session will open the browser login automatically, or they can set `SUPERMEMORY_CC_API_KEY`. Do not prescribe re-authentication for `404` or a namespace validation error.
+If no key was found, tell the user to finish any pending browser login, run `npx supermemory plugin login --only claude` in their terminal, or set `SUPERMEMORY_CC_API_KEY`. Do not start a login as part of this status check. Do not prescribe re-authentication for `404` or a namespace validation error.
