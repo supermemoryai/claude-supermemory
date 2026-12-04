@@ -31,6 +31,7 @@ const SETTINGS_DIR = path.join(os.homedir(), '.supermemory-claude');
 const CREDENTIALS_FILE = path.join(SETTINGS_DIR, 'credentials.json');
 const CLIENT_FILE = path.join(SETTINGS_DIR, 'oauth-client.json');
 const LOCK_FILE = path.join(SETTINGS_DIR, 'auth.lock');
+const LOGIN_ATTEMPT_FILE = path.join(SETTINGS_DIR, 'login-attempted');
 const AUTH_PORT = 19876;
 const AUTH_WAIT_MS = 5 * 60 * 1000;
 const HOOK_WAIT_MS = 20000;
@@ -91,6 +92,12 @@ function saveCredentials(credentials) {
       : credentials),
     savedAt: new Date().toISOString(),
   });
+}
+
+function hasAttemptedLogin() {
+  return [LOGIN_ATTEMPT_FILE, CLIENT_FILE, CREDENTIALS_FILE].some((file) =>
+    fs.existsSync(file),
+  );
 }
 
 // Hooks and the proxy are separate processes. Serialize refresh token rotation
@@ -161,6 +168,7 @@ async function withAuthLock(
         stopped = true;
       }
       recoverAbandonedLock();
+      if (background && fs.existsSync(LOCK_FILE)) throw authRequired();
       if (Date.now() >= deadline)
         throw new Error('Supermemory authentication is busy. Try again.');
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -444,6 +452,7 @@ async function clearCredentials() {
         },
       );
     }
+    writeJson(LOGIN_ATTEMPT_FILE, true);
     fs.rmSync(CREDENTIALS_FILE, { force: true });
   }, REFRESH_TIMEOUT);
 }
@@ -466,6 +475,8 @@ async function startAuthFlow(
       current.expiresAt > Date.now() + REFRESH_SKEW
     )
       return current.accessToken;
+    if (background && hasAttemptedLogin()) throw authRequired();
+    writeJson(LOGIN_ATTEMPT_FILE, true);
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(new Error('AUTH_TIMEOUT')),
@@ -589,12 +600,13 @@ async function startAuthFlow(
       server?.close();
       server?.closeAllConnections();
     }
-  }, timeoutMs, { background, preempt: true });
+  }, timeoutMs, { background, preempt: !background });
 }
 
 // The SessionStart hook is killed at 30s, so the login runs detached for five
 // minutes and the hook only waits briefly for it.
-function startBackgroundAuth(config, waitMs = HOOK_WAIT_MS) {
+async function startBackgroundAuth(config, waitMs = HOOK_WAIT_MS) {
+  if (hasAttemptedLogin()) throw authRequired();
   const child = spawn(
     process.execPath,
     [

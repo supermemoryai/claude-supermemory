@@ -140,7 +140,7 @@ async function main() {
           sendError(
             message.id,
             -32001,
-            'Supermemory is not authenticated. Start a Claude Code session with the supermemory plugin to log in, or set SUPERMEMORY_CC_API_KEY.',
+            'Supermemory is not authenticated. To connect, run npx supermemory plugin login --only claude in your terminal, or set SUPERMEMORY_CC_API_KEY.',
           );
           return;
         }

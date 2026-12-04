@@ -190,26 +190,34 @@ async function main() {
       apiKey = await getAuthToken(cwd, projectConfig);
     } catch (error) {
       if (error.code !== 'AUTH_REQUIRED') throw error;
-      try {
-        apiKey = await startBackgroundAuth(
-          getOAuthConfig(
-            getBaseUrl(cwd, projectConfig),
-            getMcpUrl(cwd, projectConfig),
-          ),
-          Math.max(1, 20000 - (Date.now() - authStartedAt)),
-        );
-      } catch (authErr) {
+      let pending = false;
+      if (input.source === 'startup') {
+        try {
+          apiKey = await startBackgroundAuth(
+            getOAuthConfig(
+              getBaseUrl(cwd, projectConfig),
+              getMcpUrl(cwd, projectConfig),
+            ),
+            Math.max(1, 20000 - (Date.now() - authStartedAt)),
+          );
+        } catch (authErr) {
+          pending = authErr.message === 'AUTH_PENDING';
+        }
+      }
+      if (!apiKey) {
         writeState(sessionId, 'context', {
           status: 'error',
           memoryItemsLoaded: 0,
         });
         output(
-          `<supermemory-status>
-${authErr.message === 'AUTH_PENDING' ? 'Finish connecting Supermemory in the browser window (you have 5 minutes). Memory turns on from your next message.' : 'Authentication failed. Start a new session to retry login.'}
-If the browser did not open, run: node "${path.join(__dirname, 'lib/auth.js')}" login
-Or set the SUPERMEMORY_CC_API_KEY environment variable.
-</supermemory-status>`,
-          [captureFailureNotice()?.systemMessage],
+          '<supermemory-status>Supermemory is not connected. Continue without memory.</supermemory-status>',
+          [
+            captureFailureNotice()?.systemMessage,
+            pending
+              ? `${MARK} Finish signing in on the open page within 5 minutes.`
+              : `${MARK} Supermemory is not connected.`,
+            `To sign in, run in your terminal: node "${path.join(__dirname, 'lib/auth.js')}" login`,
+          ],
         );
         return;
       }
