@@ -34,8 +34,10 @@ sessions and across projects.
 /plugin install supermemory
 ```
 
-Set your API key (get one at [console.supermemory.ai](https://console.supermemory.ai)),
-or just start a session and let browser login handle it:
+Start a new Claude Code session to open the first browser login. The plugin
+doesn't reopen it on later sessions, including after you close the page, deny
+access, or sign out. To retry, run `npx supermemory plugin login --only claude`
+in your terminal. You can also set an [API key](https://console.supermemory.ai):
 
 ```bash
 export SUPERMEMORY_CC_API_KEY="sm_..."

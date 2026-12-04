@@ -15,7 +15,7 @@ function getUserFriendlyError(err) {
     return 'Bad request \u2014 your API key or request format may be invalid. Check your key at https://console.supermemory.ai';
   }
   if (status === 401) {
-    return 'Authentication failed \u2014 your credentials may be expired or revoked. Start a new session to sign in, or check your configured API key.';
+    return 'Authentication failed \u2014 your credentials may be expired or revoked. Run npx supermemory plugin login --only claude in your terminal, or check your configured API key.';
   }
   if (status === 402) {
     return 'Out of credits \u2014 top up at https://console.supermemory.ai to continue saving.';
