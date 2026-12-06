@@ -1646,3 +1646,58 @@ describe('Claude Code project threads', () => {
     assert.equal(sent.some((e) => String(e.uuid).endsWith(':sent')), false);
   });
 });
+
+describe('Claude Code project chat', () => {
+  const { getNamespace } = require('../plugin/hooks/lib/container-tag.js');
+
+  function withEnv(t, values) {
+    const saved = {};
+    for (const [name, value] of Object.entries(values)) {
+      saved[name] = process.env[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    t.after(() => {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+  }
+
+  function projectFiles(t, config) {
+    const dir = makeTempDir(t, 'project-files');
+    mkdirSync(join(dir, '.supermemory-claude'), { recursive: true });
+    writeFileSync(join(dir, '.supermemory-claude', 'config.json'), JSON.stringify(config));
+    return dir;
+  }
+
+  test('the project chat, with no repository, saves to the container named in the project files folder', (t) => {
+    const chatFolder = makeTempDir(t, 'project-chat');
+    withEnv(t, {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_PROJECTS_SESSION: '1',
+      SUPERMEMORY_PROJECT_FILES_DIR: projectFiles(t, { repoContainerTag: 'repo_docs_app__0123456789abcdef' }),
+      SUPERMEMORY_REPO_TAG: undefined,
+    });
+    assert.equal(getNamespace(chatFolder), 'repo_docs_app__0123456789abcdef');
+  });
+
+  test('a repository keeps its own container, and sessions outside a project ignore the project files folder', (t) => {
+    const files = projectFiles(t, { repoContainerTag: 'repo_docs_app__0123456789abcdef' });
+    withEnv(t, {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_PROJECTS_SESSION: '1',
+      SUPERMEMORY_PROJECT_FILES_DIR: files,
+      SUPERMEMORY_REPO_TAG: undefined,
+    });
+    const { repo } = makeRepo(t);
+    mkdirSync(join(repo, '.claude', '.supermemory-claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', '.supermemory-claude', 'config.json'), JSON.stringify({ repoContainerTag: 'repo_own__fedcba9876543210' }));
+    assert.equal(getNamespace(repo), 'repo_own__fedcba9876543210');
+
+    process.env.CLAUDE_CODE_PROJECTS_SESSION = '0';
+    assert.match(getNamespace(makeTempDir(t, 'plain-cloud')), /^repo_.*__[0-9a-f]{16}$/);
+    assert.notEqual(getNamespace(makeTempDir(t, 'plain-cloud-2')), 'repo_docs_app__0123456789abcdef');
+  });
+});

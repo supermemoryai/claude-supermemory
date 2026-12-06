@@ -225,7 +225,12 @@ Progress checklists and status notes are left as they are.
 A cloud session or project thread starts in a workspace folder that holds the
 cloned repositories. When that folder holds one repository, the plugin uses
 that repository's container, the same one your machine uses. With several, set
-`SUPERMEMORY_REPO_TAG` in the environment to pick one. Captures from the cloud
+`SUPERMEMORY_REPO_TAG` in the environment to pick one. A project's chat has no
+repository at all; to give it a container, put a `config.json` such as
+`{"repoContainerTag": "repo_my_app__…"}` in `.supermemory-claude/` inside the
+project's files folder (`/mnt/project-files`), which every session of the
+project shares. A repository's own `.claude/.supermemory-claude/config.json`
+still wins in a thread that has one. Captures from the cloud
 carry `sm_claude_code_remote: true` and `sm_claude_code_entrypoint` metadata.
 
 ## Configuration
