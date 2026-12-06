@@ -4,10 +4,13 @@
 // Claude is working, as a queued_command attachment; and Claude answers through
 // the project's message tools (post_message and the like) instead of reply
 // text. Supermemory's session parser skips isMeta prompts, attachments and tool
-// calls, so a thread's turns arrive empty and nothing is filed. For entries
-// Claude Code marks projectsSession, a relay is sent as an ordinary prompt and
-// each message Claude sent through a project tool is added after its tool call
-// as reply text. Every other session is sent unchanged.
+// calls, so a thread's turns arrive empty and nothing is filed. The thread's
+// opening wake and the coordinator's brief come appended to the session context
+// (project instructions and memory), one isMeta entry the parser skips whole.
+// For entries Claude Code marks projectsSession, the opening and each relay are
+// sent as ordinary prompts, the session context itself is not sent, and each
+// message Claude sent through a project tool is added after its tool call as
+// reply text. Every other session is sent unchanged.
 
 const PROJECTS_SERVER = 'hearthbot';
 // Tools that send words to a person or another session, with the label each
@@ -18,6 +21,50 @@ const SENT_LABELS = new Map([
   ['message_coordinator', 'To the coordinator: '],
   ['message_thread', 'To another thread: '],
 ]);
+
+const SESSION_CONTEXT_OPEN = /^\s*<session-context(?:\s+nonce="([^"]*)")?[^>]*>/;
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+function isSessionContext(entry) {
+  return (
+    entry?.projectsSession === true &&
+    entry.type === 'user' &&
+    entry.isMeta === true &&
+    SESSION_CONTEXT_OPEN.test(textOf(entry.message?.content))
+  );
+}
+
+// What follows the session context in its entry (the opening wake and the coordinator's brief), as a prompt; null when nothing does. The closing tag must carry the opening tag's nonce, so text inside the context cannot end it early.
+function openingPrompt(entry) {
+  if (!isSessionContext(entry)) return null;
+  const text = textOf(entry.message.content);
+  const nonce = SESSION_CONTEXT_OPEN.exec(text)[1];
+  const close = nonce
+    ? `</session-context nonce="${nonce}">`
+    : '</session-context>';
+  const end = text.lastIndexOf(close);
+  if (end === -1) return null;
+  const opening = text.slice(end + close.length).trim();
+  if (!opening) return null;
+  return {
+    type: 'user',
+    uuid: `${entry.uuid}:opening`,
+    parentUuid: entry.uuid,
+    sessionId: entry.sessionId,
+    timestamp: entry.timestamp,
+    isSidechain: entry.isSidechain,
+    projectsSession: true,
+    message: { role: 'user', content: opening },
+  };
+}
 
 function isRelayOrigin(origin) {
   return (
@@ -91,6 +138,10 @@ function sentText(block) {
 // The entries to send in place of one transcript entry.
 function projectsEntries(entry) {
   if (entry?.projectsSession !== true) return [entry];
+  if (isSessionContext(entry)) {
+    const opening = openingPrompt(entry);
+    return opening ? [opening] : [];
+  }
   if (isProjectsRelay(entry) && entry.isMeta) {
     const { isMeta: _isMeta, ...prompt } = entry;
     return [prompt];
@@ -119,4 +170,4 @@ function projectsEntries(entry) {
   ];
 }
 
-module.exports = { isProjectsRelay, projectsEntries, sentText };
+module.exports = { isProjectsRelay, openingPrompt, projectsEntries, sentText };

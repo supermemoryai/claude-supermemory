@@ -223,7 +223,10 @@ a queued-command attachment), and Claude answers through the project's message
 tools rather than reply text. Supermemory's session parser skips all of these,
 so the plugin sends a relay as an ordinary prompt and adds each message Claude
 sent (a post, a decision it asked for, a note to the coordinator) as reply
-text. Progress checklists and status notes are left as they are.
+text. Progress checklists and status notes are left as they are. A thread's
+opening wake and brief arrive appended to its session context (the project's
+instructions and memory); the plugin sends that opening as the thread's first
+prompt, and leaves the session context itself out of the capture.
 
 In any cloud session, a scheduled task or a message queued for the session
 arrives as a `<task-notification>` that asks Claude to call `ReadNotifications`,

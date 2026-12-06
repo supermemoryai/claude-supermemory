@@ -4,7 +4,7 @@ const os = require('node:os');
 const { createHash } = require('node:crypto');
 const { atomicWriteJson } = require('./session-state');
 const { redactSecrets } = require('./redact');
-const { projectsEntries } = require('./projects-session');
+const { openingPrompt, projectsEntries } = require('./projects-session');
 const { notificationEntries } = require('./remote-notifications');
 const { isHostNotificationEntry } = require('./session-scope');
 const {
@@ -69,20 +69,25 @@ function parseLine(line) {
   }
 }
 
-// Without a cursor, start after the legacy UUID tracker, or at the latest turn, so pre-install history is never uploaded.
+// Without a cursor, start after the legacy UUID tracker, or at the latest turn, so pre-install history is never uploaded. In a project thread a prompt with no reply yet (the opening brief, then the first message) belongs with the next one.
 function bootstrapOffset(fd, size, sessionId) {
   if (size === 0) return 0;
   const buf = Buffer.alloc(size);
   fs.readSync(fd, buf, 0, size, 0);
   const lastUuid = getLastCapturedUuid(sessionId);
   let latestTurn = 0;
+  let replied = true;
   let start = 0;
   while (start < size) {
     const newline = buf.indexOf(0x0a, start);
     if (newline === -1) break;
     const entry = parseLine(buf.subarray(start, newline).toString('utf8'));
     if (lastUuid && entry?.uuid === lastUuid) return newline + 1;
-    if (startsTurn(entry)) latestTurn = start;
+    if (startsTurn(entry) || openingPrompt(entry)) {
+      if (replied || entry.projectsSession !== true) latestTurn = start;
+      replied = false;
+    }
+    if (entry?.type === 'assistant') replied = true;
     start = newline + 1;
   }
   return latestTurn;

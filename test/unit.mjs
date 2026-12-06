@@ -1654,6 +1654,45 @@ describe('Claude Code project threads', () => {
     assert.deepEqual(said(sent.find((e) => e.uuid === 'a4:sent')), ['The changelog is added too.']);
   });
 
+  test('a thread\'s opening brief is sent as its first prompt, without the project instructions around it', async (t) => {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const context = [
+      '<session-context nonce="c0ffee">',
+      '<project-instructions>Project rule: ship on Fridays.</project-instructions>',
+      '<project-memory>A note that quotes </session-context> and </session-context nonce="other"> in passing.</project-memory>',
+      '</session-context nonce="c0ffee">',
+      '<wake reason="spawn"><thread ts="t1"><message from="system" role="initiator">New thread</message></thread></wake>',
+      '<relay from="coordinator" reason="spawn"><cited author="user" name="Sam">Set up the plugin for the docs site.</cited><note>Start with the release notes.</note></relay>',
+    ].join('\n');
+    const entries = [
+      { type: 'user', uuid: 'ctx', isMeta: true, projectsSession: true, message: { role: 'user', content: context } },
+      { type: 'user', uuid: 'w1', origin: { kind: 'human' }, projectsSession: true, message: { content: '<wake reason="mention">Sam: please hurry.</wake>' } },
+      { type: 'assistant', uuid: 'a1', projectsSession: true, message: { content: [tool('mcp__hearthbot__post_message', { text: 'The plugin is set up for the docs site.' })] } },
+    ];
+    const transcript = join(makeTempDir(t, 'projects-opening'), 'session.jsonl');
+    writeFileSync(transcript, entries.map(line).join(''));
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    assert.equal((await runHook('capture.js', { session_id: 'projects-opening', cwd: repo, transcript_path: transcript }, env)).code, 0);
+    assert.equal(stub.requests.length, 1);
+    const sent = JSON.parse(stub.requests[0].body).content.trim().split('\n').map((l) => JSON.parse(l));
+
+    const opening = sent.find((e) => e.uuid === 'ctx:opening');
+    assert.ok(opening, 'the opening brief is captured on the first save');
+    assert.equal(opening.type, 'user');
+    assert.equal(opening.isMeta, undefined);
+    assert.match(opening.message.content, /^<wake reason="spawn">/);
+    assert.match(opening.message.content, /Start with the release notes\./);
+    assert.doesNotMatch(opening.message.content, /Project rule|A note that quotes/);
+    assert.equal(sent.some((e) => e.uuid === 'ctx'), false, 'the project instructions and memory are not sent');
+    assert.ok(sent.some((e) => e.uuid === 'w1'), 'the first message from a person follows it');
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a1:sent')), ['The plugin is set up for the docs site.']);
+  });
+
   test('a session outside a project is sent unchanged', async (t) => {
     const sent = await capture(t, 'terminal-session', false);
     assert.equal(sent.find((e) => e.uuid === 'q1')?.isMeta, true);
