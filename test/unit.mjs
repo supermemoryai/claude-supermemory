@@ -1457,3 +1457,138 @@ describe('statusline rendering', () => {
     );
   });
 });
+
+describe('cloud proxy fetch', () => {
+  const { bypassesProxy, getFetch, proxyFor } = require(
+    '../plugin/hooks/lib/proxy-fetch.js',
+  );
+  const CLOUD = {
+    CLAUDE_CODE_REMOTE: 'true',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
+  };
+
+  test('uses the proxy only in a cloud session, for https targets', () => {
+    const target = 'https://api.supermemory.ai/v3/profile';
+    assert.equal(proxyFor(target, { HTTPS_PROXY: CLOUD.HTTPS_PROXY }), null);
+    assert.equal(proxyFor(target, { CLAUDE_CODE_REMOTE: 'true' }), null);
+    assert.equal(proxyFor('http://127.0.0.1:3000/x', CLOUD), null);
+    assert.equal(proxyFor(target, CLOUD)?.href, 'http://127.0.0.1:9/');
+    assert.equal(
+      proxyFor(target, { CLAUDE_CODE_REMOTE: 'true', https_proxy: 'x' }),
+      null,
+    );
+    assert.equal(getFetch(target, {}), globalThis.fetch);
+  });
+
+  test('honours NO_PROXY', () => {
+    assert.equal(bypassesProxy('api.supermemory.ai', ''), false);
+    assert.equal(bypassesProxy('api.supermemory.ai', '*'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', 'supermemory.ai'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', '.supermemory.ai'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', 'localhost, 127.0.0.1'), false);
+    assert.equal(bypassesProxy('notsupermemory.ai', 'supermemory.ai'), false);
+    assert.equal(
+      proxyFor('https://api.supermemory.ai/', {
+        ...CLOUD,
+        NO_PROXY: 'api.supermemory.ai:443',
+      }),
+      null,
+    );
+  });
+
+  const openssl = spawnSync('openssl', ['version']).status === 0;
+
+  test(
+    'tunnels a request through the proxy and returns the response',
+    { skip: !openssl && 'openssl not available' },
+    async (t) => {
+      const https = require('node:https');
+      const net = require('node:net');
+      const dir = join(tmpdir(), `sm-proxy-${process.pid}-${Date.now()}`);
+      mkdirSync(dir, { recursive: true });
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const made = spawnSync('openssl', [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+        '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'),
+      ]);
+      assert.equal(made.status, 0, String(made.stderr));
+      const cert = readFileSync(join(dir, 'cert.pem'));
+
+      const seen = [];
+      const target = https.createServer(
+        { key: readFileSync(join(dir, 'key.pem')), cert },
+        (req, res) => {
+          let body = '';
+          req.on('data', (c) => {
+            body += c;
+          });
+          req.on('end', () => {
+            seen.push({
+              method: req.method,
+              url: req.url,
+              auth: req.headers.authorization,
+              body,
+            });
+            res.writeHead(201, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'doc_1', status: 'queued' }));
+          });
+        },
+      );
+      const tunnels = [];
+      let refuse = false;
+      const proxy = http.createServer();
+      proxy.on('connect', (req, client) => {
+        tunnels.push(req.url);
+        if (refuse) {
+          client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+          return;
+        }
+        const [, port] = req.url.split(':');
+        const upstream = net.connect(Number(port), '127.0.0.1', () => {
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          upstream.pipe(client);
+          client.pipe(upstream);
+        });
+      });
+      await new Promise((r) => target.listen(0, '127.0.0.1', r));
+      await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+      t.after(() => {
+        target.close();
+        proxy.close();
+      });
+
+      const url = `https://localhost:${target.address().port}/v3/documents`;
+      const env = {
+        CLAUDE_CODE_REMOTE: 'true',
+        HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      };
+      const fetchViaProxy = getFetch(url, env, { ca: cert });
+      assert.notEqual(fetchViaProxy, globalThis.fetch);
+
+      const res = await fetchViaProxy(url, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sm_test', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'hello' }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(res.status, 201);
+      assert.deepEqual(await res.json(), { id: 'doc_1', status: 'queued' });
+      assert.deepEqual(tunnels, [`localhost:${target.address().port}`]);
+      assert.deepEqual(seen, [
+        {
+          method: 'POST',
+          url: '/v3/documents',
+          auth: 'Bearer sm_test',
+          body: '{"content":"hello"}',
+        },
+      ]);
+
+      refuse = true;
+      await assert.rejects(
+        fetchViaProxy(url, { signal: AbortSignal.timeout(5000) }),
+        (err) => err.code === 'ERR_PROXY_TUNNEL',
+      );
+    },
+  );
+});

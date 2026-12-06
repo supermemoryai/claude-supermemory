@@ -3,6 +3,7 @@ const readline = require('node:readline');
 const { getContainerTag } = require('./lib/container-tag');
 const { settleAuth } = require('./lib/auth');
 const { getAuthToken, getMcpUrl } = require('./lib/settings');
+const { getFetch } = require('./lib/proxy-fetch');
 const REQUEST_TIMEOUT_MS = 30000;
 const DEFAULT_MCP_URL = process.argv[2];
 
@@ -74,7 +75,8 @@ async function forward(message, apiKey) {
   };
   if (sessionId) headers['Mcp-Session-Id'] = sessionId;
 
-  const response = await fetch(getMcpUrl(undefined, undefined, DEFAULT_MCP_URL), {
+  const url = getMcpUrl(undefined, undefined, DEFAULT_MCP_URL);
+  const response = await getFetch(url)(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(message),

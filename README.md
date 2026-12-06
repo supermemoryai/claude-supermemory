@@ -208,6 +208,13 @@ project don't load plugins installed on your machine. To remember them too:
 3. Allow `api.supermemory.ai` and `mcp.supermemory.ai` in the environment's
    network access.
 
+A cloud VM reaches the internet only through the proxy named in `HTTPS_PROXY`,
+which Node's built-in `fetch` ignores, so in a cloud session the plugin sends
+its requests through that proxy. That also means the key can stay out of the
+VM: save it as a network secret for `api.supermemory.ai` (Bearer) and set
+`SUPERMEMORY_CC_API_KEY` to any placeholder; the proxy replaces the header
+before the request leaves.
+
 A cloud session or project thread starts in a workspace folder that holds the
 cloned repositories. When that folder holds one repository, the plugin uses
 that repository's container, the same one your machine uses. With several, set
