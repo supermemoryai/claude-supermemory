@@ -79,6 +79,12 @@ async function main() {
       sm_project_id: getProjectIdentity(cwd),
       sm_scope: 'personal',
       sm_capture_mode: 'automatic',
+      ...(process.env.CLAUDE_CODE_ENTRYPOINT && {
+        sm_claude_code_entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT,
+      }),
+      ...(process.env.CLAUDE_CODE_REMOTE === 'true' && {
+        sm_claude_code_remote: true,
+      }),
       timestamp: new Date().toISOString(),
     };
     const captured = readState(sessionId, 'capture')?.count || 0;

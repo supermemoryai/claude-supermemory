@@ -190,6 +190,25 @@ async function main() {
       apiKey = await getAuthToken(cwd, projectConfig);
     } catch (error) {
       if (error.code !== 'AUTH_REQUIRED') throw error;
+      // A cloud VM has no browser to finish the login in, and it starts fresh
+      // each session, so a login would be attempted (and waited for) every time.
+      if (process.env.CLAUDE_CODE_REMOTE === 'true') {
+        writeState(sessionId, 'context', {
+          status: 'error',
+          memoryItemsLoaded: 0,
+        });
+        output(
+          `<supermemory-status>
+Supermemory is not connected in this cloud session. Continue without memory.
+To connect it, add SUPERMEMORY_CC_API_KEY to the environment variables of this session's cloud environment, and allow api.supermemory.ai and mcp.supermemory.ai in its network access.
+</supermemory-status>`,
+          [
+            captureFailureNotice()?.systemMessage,
+            `${MARK} Supermemory is not connected in this cloud session: add SUPERMEMORY_CC_API_KEY to its cloud environment.`,
+          ],
+        );
+        return;
+      }
       try {
         apiKey = await startBackgroundAuth(
           getOAuthConfig(

@@ -191,6 +191,29 @@ For swarms that replay one task across many sessions, two local indexes in
   failed or timed-out search is never cached. Opt out with `dedupeRecallQueries: false` /
   `SUPERMEMORY_DEDUPE_RECALL_QUERIES=false`.
 
+### Cloud sessions and Claude Code projects
+
+Cloud sessions (Claude Code on the web) and the threads of a Claude Code
+project don't load plugins installed on your machine. To remember them too:
+
+1. Add the plugin to your claude.ai account at
+   [claude.ai/customize/plugins](https://claude.ai/customize/plugins): **Add**,
+   then add the `supermemoryai/claude-supermemory` marketplace and turn on
+   `supermemory`. On a machine where you already installed it with `/plugin`,
+   Claude Code keeps that copy and skips the synced one.
+2. In the cloud environment the sessions use, add `SUPERMEMORY_CC_API_KEY` to
+   its environment variables. A cloud VM has no browser to finish a login in,
+   so the plugin doesn't try one there; without a key it says so and the
+   session continues without memory.
+3. Allow `api.supermemory.ai` and `mcp.supermemory.ai` in the environment's
+   network access.
+
+A cloud session or project thread starts in a workspace folder that holds the
+cloned repositories. When that folder holds one repository, the plugin uses
+that repository's container, the same one your machine uses. With several, set
+`SUPERMEMORY_REPO_TAG` in the environment to pick one. Captures from the cloud
+carry `sm_claude_code_remote: true` and `sm_claude_code_entrypoint` metadata.
+
 ## Configuration
 
 ### Environment variables

@@ -76,7 +76,7 @@ function makeRepo(t, name = 'Example Project') {
   return { repo, git, home };
 }
 
-function readTags(cwd, home) {
+function readTags(cwd, home, env = {}) {
   const modulePath = join(HOOKS_DIR, 'lib', 'container-tag.js');
   const script = `
     const tags = require(${JSON.stringify(modulePath)});
@@ -88,13 +88,20 @@ function readTags(cwd, home) {
   const result = spawnSync('node', ['-e', script, cwd], {
     cwd,
     encoding: 'utf-8',
-    env: { ...process.env, HOME: home, USERPROFILE: home },
+    env: {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => key !== 'CLAUDE_CODE_REMOTE'),
+      ),
+      HOME: home,
+      USERPROFILE: home,
+      ...env,
+    },
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
 
-const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
+const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_REMOTE|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
 
 function runHook(name, input, env = {}) {
   const hostless = Object.fromEntries(
@@ -179,6 +186,34 @@ describe('container tags', () => {
     assert.match(base, /^repo_local_only__/);
     assert.equal(readTags(join(workspaces, 'berlin'), home).tag, base);
     assert.equal(readTags(join(workspaces, 'tokyo'), home).tag, base);
+  });
+
+  test('a cloud session started in a workspace folder holding one repository uses that repository', (t) => {
+    const { repo, home } = makeRepo(t);
+    const workspace = join(repo, '..');
+    const cloud = { CLAUDE_CODE_REMOTE: 'true' };
+    assert.deepEqual(readTags(workspace, home, cloud), readTags(repo, home));
+    assert.notEqual(readTags(workspace, home).tag, readTags(repo, home).tag);
+  });
+
+  test('a cloud workspace folder reads the project config of its one repository', (t) => {
+    const { repo, git, home } = makeRepo(t);
+    const configDir = join(git(['rev-parse', '--show-toplevel']), '.claude', '.supermemory-claude');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ repoContainerTag: 'team_tag' }));
+    assert.equal(readTags(join(repo, '..'), home, { CLAUDE_CODE_REMOTE: 'true' }).tag, 'team_tag');
+  });
+
+  test('a cloud workspace folder holding several repositories keeps the folder identity', (t) => {
+    const { repo, home } = makeRepo(t);
+    const workspace = join(repo, '..');
+    const second = join(workspace, 'second');
+    mkdirSync(second);
+    spawnSync('git', ['init'], { cwd: second });
+    assert.equal(
+      readTags(workspace, home, { CLAUDE_CODE_REMOTE: 'true' }).tag,
+      readTags(workspace, home).tag,
+    );
   });
 
   test('honors the project-config override', (t) => {
@@ -462,6 +497,30 @@ describe('session-start hook', () => {
   });
 });
 
+describe('session-start hook in a cloud session', () => {
+  test('without a key it says how to add one to the cloud environment instead of opening a browser login', async (t) => {
+    const { repo } = makeRepo(t);
+    const home = makeTempDir(t, 'cloud-home');
+    const started = Date.now();
+    const { code, stdout } = await runHook(
+      'session-start.js',
+      { session_id: 'cloud-1', cwd: repo, source: 'startup' },
+      {
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CODE_REMOTE: 'true',
+        SUPERMEMORY_CC_API_KEY: '',
+      },
+    );
+    assert.equal(code, 0);
+    assert.ok(Date.now() - started < 10000, 'did not wait for a browser login');
+    const output = JSON.parse(stdout);
+    assert.match(output.hookSpecificOutput.additionalContext, /SUPERMEMORY_CC_API_KEY/);
+    assert.match(output.hookSpecificOutput.additionalContext, /cloud environment/);
+    assert.equal(existsSync(join(home, '.supermemory-claude', 'oauth-client.json')), false);
+  });
+});
+
 describe('transcript turn boundaries', () => {
   const prompt = { type: 'user', uuid: 'u1', message: { content: 'Opening prompt' } };
   const toolUse = {
@@ -653,7 +712,7 @@ describe('v5 session capture', () => {
     message: { content: [{ type: 'text', text }] },
   });
 
-  async function setup(t, name) {
+  async function setup(t, name, extraEnv = {}) {
     const { repo, home } = makeRepo(t);
     mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
     writeFileSync(join(home, '.supermemory-claude', 'credentials.json'),
@@ -664,7 +723,7 @@ describe('v5 session capture', () => {
       res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
     });
     const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url,
-      SUPERMEMORY_API_VERSION: 'v5' };
+      SUPERMEMORY_API_VERSION: 'v5', ...extraEnv };
     const run = (extra = {}) => runHook('capture.js',
       { session_id: name, cwd: repo, transcript_path: transcript, ...extra }, env);
     const sent = () => stub.requests.map((request) => JSON.parse(request.body));
@@ -717,6 +776,24 @@ describe('v5 session capture', () => {
     assert.equal(sent().length, 2);
     assert.doesNotMatch(sent()[1].content, /three steps/);
     assert.match(sent()[1].content, /Mostly timing\./);
+  });
+
+  test('a capture from a cloud project thread records where it ran', async (t) => {
+    const { transcript, run, sent } = await setup(t, 'v5-cloud', {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_ENTRYPOINT: 'remote_projects',
+    });
+    writeFileSync(transcript, line(user('u1', 'plan the release')) + line(reply('a1', 'Three steps.')));
+    assert.equal((await run()).code, 0);
+    assert.equal(sent()[0].metadata.sm_claude_code_remote, true);
+    assert.equal(sent()[0].metadata.sm_claude_code_entrypoint, 'remote_projects');
+  });
+
+  test('a local capture carries no cloud marker', async (t) => {
+    const { transcript, run, sent } = await setup(t, 'v5-local');
+    writeFileSync(transcript, line(user('u1', 'plan the release')) + line(reply('a1', 'Three steps.')));
+    await run();
+    assert.equal(sent()[0].metadata.sm_claude_code_remote, undefined);
   });
 
   test('a session without a cursor starts at its latest turn', async (t) => {
