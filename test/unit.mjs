@@ -1592,3 +1592,57 @@ describe('cloud proxy fetch', () => {
     },
   );
 });
+
+describe('Claude Code project threads', () => {
+  const line = (entry) => `${JSON.stringify(entry)}\n`;
+  const tool = (name, input) => ({ type: 'tool_use', id: `toolu_${name}`, name, input });
+  const said = (entry) => entry.message.content.filter((b) => b.type === 'text').map((b) => b.text);
+
+  async function capture(t, name, projectsSession) {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const mark = projectsSession ? { projectsSession: true } : {};
+    const entries = [
+      { type: 'user', uuid: 'w1', origin: { kind: 'human' }, message: { content: '<wake reason="mention">Sam asked: set up the plugin.</wake>' } },
+      { type: 'assistant', uuid: 'a1', message: { content: [tool('mcp__hearthbot__update_progress_checklist', { text: '✱ Set up the plugin' })] } },
+      { type: 'assistant', uuid: 'a2', message: { content: [tool('mcp__hearthbot__post_message', { text: 'The plugin is set up for the docs site.' })] } },
+      { type: 'user', uuid: 'r1', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_mcp__hearthbot__post_message', content: '{"message_id":"m1"}' }] } },
+      { type: 'user', uuid: 's1', isMeta: true, message: { content: '<system-note>Thread state: the user last wrote 0m ago.</system-note>' } },
+      { type: 'user', uuid: 'q1', isMeta: true, origin: { kind: 'task-notification', subkind: 'projects-relay' }, message: { content: '<relay from="coordinator"><cited author="user" name="Sam">Now test it on the blog too.</cited></relay>' } },
+      { type: 'assistant', uuid: 'a3', message: { content: [
+        tool('mcp__hearthbot__request_decision', { question: 'Test the blog today or tomorrow?', options: [{ label: 'Today', consequence: 'Runs now.' }, { label: 'Tomorrow', consequence: 'Runs at 9 AM.' }], recommended: 0 }),
+        tool('mcp__hearthbot__message_coordinator', { text: 'Asked Sam when to test the blog.' }),
+      ] } },
+    ].map((entry) => ({ ...entry, ...mark }));
+    const transcript = join(makeTempDir(t, name), 'session.jsonl');
+    writeFileSync(transcript, entries.map(line).join(''));
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    assert.equal((await runHook('capture.js', { session_id: name, cwd: repo, transcript_path: transcript }, env)).code, 0);
+    assert.equal(stub.requests.length, 1);
+    return JSON.parse(stub.requests[0].body).content.trim().split('\n').map((l) => JSON.parse(l));
+  }
+
+  test('a relayed message is sent as a prompt and the messages Claude posted are sent as its reply', async (t) => {
+    const sent = await capture(t, 'projects-thread', true);
+    const relay = sent.find((e) => e.uuid === 'q1');
+    assert.ok(relay, 'the relayed message is captured');
+    assert.equal(relay.isMeta, undefined);
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a2:sent')), ['The plugin is set up for the docs site.']);
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a3:sent')), [
+      'Decision asked: Test the blog today or tomorrow?\n1. Today: Runs now. (recommended)\n2. Tomorrow: Runs at 9 AM.',
+      'To the coordinator: Asked Sam when to test the blog.',
+    ]);
+    assert.equal(sent.find((e) => e.uuid === 'a1:sent'), undefined, 'a progress checklist is not turned into a reply');
+    assert.equal(sent.find((e) => e.uuid === 's1').isMeta, true, 'a thread-state note stays a system note');
+  });
+
+  test('a session outside a project is sent unchanged', async (t) => {
+    const sent = await capture(t, 'terminal-session', false);
+    assert.equal(sent.find((e) => e.uuid === 'q1')?.isMeta, true);
+    assert.equal(sent.some((e) => String(e.uuid).endsWith(':sent')), false);
+  });
+});

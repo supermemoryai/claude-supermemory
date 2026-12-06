@@ -9,7 +9,12 @@ const ORCHESTRATOR_ENV = [
 ];
 
 const TASK_NOTIFICATION_TAG = '<task-notification>';
-const USER_AUTHORED_SUBKINDS = new Set(['scheduled-trigger', 'session-inbox']);
+// projects-relay: a message from the people of a Claude Code project, relayed to one of its threads.
+const USER_AUTHORED_SUBKINDS = new Set([
+  'scheduled-trigger',
+  'session-inbox',
+  'projects-relay',
+]);
 const PRINT_FLAGS = new Set(['-p', '--print']);
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish']);
 const VALUE_OPTIONS = new Set([
@@ -50,7 +55,7 @@ function isOrchestrated() {
   return ORCHESTRATOR_ENV.some((name) => process.env[name]);
 }
 
-// Relayed background-task results are user turns with origin.kind "task-notification"; scheduled fires and inbox messages are the user's own.
+// Relayed background-task results are user turns with origin.kind "task-notification"; scheduled fires, inbox messages and project relays are the user's own.
 function isHostNotificationEntry(entry) {
   return (
     entry?.type === 'user' &&

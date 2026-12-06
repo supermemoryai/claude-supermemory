@@ -4,6 +4,7 @@ const os = require('node:os');
 const { createHash } = require('node:crypto');
 const { atomicWriteJson } = require('./session-state');
 const { redactSecrets } = require('./redact');
+const { projectsEntries } = require('./projects-session');
 const { isHostNotificationEntry } = require('./session-scope');
 const {
   cleanContent,
@@ -118,37 +119,39 @@ function hashPrefix(fd, len) {
   return sha256(buf);
 }
 
-// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands.
+// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands. Project-thread entries are reshaped first (projects-session.js).
 function filterRecords(lines, cursor, options) {
   let hidden = Boolean(cursor.hidden);
   let pendingReply = cursor.pendingReply || '';
   let lastReply = cursor.lastReply || '';
   const kept = [];
   for (const line of lines) {
-    const entry = parseLine(line);
-    if (!entry) {
+    const parsed = parseLine(line);
+    if (!parsed) {
       if (!hidden) kept.push(redactText(line));
       continue;
     }
-    if (startsTurn(entry)) {
-      hidden =
-        isFullyPrivate(getTextFromEntry(entry)) ||
-        (!options.captureSubagents && isHostNotificationEntry(entry));
-      pendingReply = '';
-    }
-    if (hidden) continue;
-    if (entry.type === 'assistant') {
-      const text = replyText(entry);
-      if (text) {
-        const hash = sha256(text);
-        lastReply = hash;
-        if (hash === pendingReply) {
-          pendingReply = '';
-          continue;
+    for (const entry of projectsEntries(parsed)) {
+      if (startsTurn(entry)) {
+        hidden =
+          isFullyPrivate(getTextFromEntry(entry)) ||
+          (!options.captureSubagents && isHostNotificationEntry(entry));
+        pendingReply = '';
+      }
+      if (hidden) continue;
+      if (entry.type === 'assistant') {
+        const text = replyText(entry);
+        if (text) {
+          const hash = sha256(text);
+          lastReply = hash;
+          if (hash === pendingReply) {
+            pendingReply = '';
+            continue;
+          }
         }
       }
+      kept.push(JSON.stringify(entry, redactValue));
     }
-    kept.push(JSON.stringify(entry, redactValue));
   }
 
   const finalText = cleanContent(options.lastAssistantMessage);

@@ -215,6 +215,13 @@ VM: save it as a network secret for `api.supermemory.ai` (Bearer) and set
 `SUPERMEMORY_CC_API_KEY` to any placeholder; the proxy replaces the header
 before the request leaves.
 
+In a project thread, messages after the first arrive as relays that Claude
+Code marks as system entries, and Claude answers through the project's message
+tools rather than reply text. Supermemory's session parser skips both, so the
+plugin sends a relay as an ordinary prompt and adds each message Claude sent
+(a post, a decision it asked for, a note to the coordinator) as reply text.
+Progress checklists and status notes are left as they are.
+
 A cloud session or project thread starts in a workspace folder that holds the
 cloned repositories. When that folder holds one repository, the plugin uses
 that repository's container, the same one your machine uses. With several, set
