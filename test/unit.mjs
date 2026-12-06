@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -90,7 +91,7 @@ function readTags(cwd, home, env = {}) {
     encoding: 'utf-8',
     env: {
       ...Object.fromEntries(
-        Object.entries(process.env).filter(([key]) => key !== 'CLAUDE_CODE_REMOTE'),
+        Object.entries(process.env).filter(([key]) => !HOST_ENV.test(key)),
       ),
       HOME: home,
       USERPROFILE: home,
@@ -101,7 +102,7 @@ function readTags(cwd, home, env = {}) {
   return JSON.parse(result.stdout);
 }
 
-const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_REMOTE|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
+const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_PROJECTS_SESSION|CLAUDE_CODE_REMOTE|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
 
 function runHook(name, input, env = {}) {
   const hostless = Object.fromEntries(
@@ -1617,6 +1618,9 @@ describe('Claude Code project threads', () => {
         tool('mcp__hearthbot__request_decision', { question: 'Test the blog today or tomorrow?', options: [{ label: 'Today', consequence: 'Runs now.' }, { label: 'Tomorrow', consequence: 'Runs at 9 AM.' }], recommended: 0 }),
         tool('mcp__hearthbot__message_coordinator', { text: 'Asked Sam when to test the blog.' }),
       ] } },
+      { type: 'attachment', uuid: 'n2', attachment: { type: 'queued_command', commandMode: 'prompt', isMeta: true, prompt: '<system-note>Thread state: the user last wrote 1m ago.</system-note>' } },
+      { type: 'attachment', uuid: 'q2', attachment: { type: 'queued_command', commandMode: 'prompt', isMeta: true, origin: { kind: 'task-notification', subkind: 'projects-relay' }, prompt: '<relay from="coordinator"><cited author="user" name="Sam">Also add the changelog.</cited></relay>' } },
+      { type: 'assistant', uuid: 'a4', message: { content: [tool('mcp__hearthbot__post_message', { text: 'The changelog is added too.' })] } },
     ].map((entry) => ({ ...entry, ...mark }));
     const transcript = join(makeTempDir(t, name), 'session.jsonl');
     writeFileSync(transcript, entries.map(line).join(''));
@@ -1640,10 +1644,91 @@ describe('Claude Code project threads', () => {
     assert.equal(sent.find((e) => e.uuid === 's1').isMeta, true, 'a thread-state note stays a system note');
   });
 
+  test('a message relayed while Claude was working is sent as a prompt, and a queued thread-state note is not', async (t) => {
+    const sent = await capture(t, 'projects-thread-queued', true);
+    const relay = sent.find((e) => e.uuid === 'q2');
+    assert.equal(relay.type, 'user');
+    assert.equal(relay.isMeta, undefined);
+    assert.equal(relay.message.content, '<relay from="coordinator"><cited author="user" name="Sam">Also add the changelog.</cited></relay>');
+    assert.equal(sent.find((e) => e.uuid === 'n2').type, 'attachment', 'the queued thread-state note is left as it was');
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a4:sent')), ['The changelog is added too.']);
+  });
+
   test('a session outside a project is sent unchanged', async (t) => {
     const sent = await capture(t, 'terminal-session', false);
     assert.equal(sent.find((e) => e.uuid === 'q1')?.isMeta, true);
+    assert.equal(sent.find((e) => e.uuid === 'q2')?.type, 'attachment');
     assert.equal(sent.some((e) => String(e.uuid).endsWith(':sent')), false);
+  });
+});
+
+describe('cloud scheduled tasks and queued messages', () => {
+  const line = (entry) => `${JSON.stringify(entry)}\n`;
+
+  // Each batch is appended to the transcript and captured, as at the end of each turn; returns what the last capture sent.
+  async function capture(t, name, ...batches) {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const transcript = join(makeTempDir(t, name), 'session.jsonl');
+    writeFileSync(transcript, '');
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    for (const batch of batches) {
+      appendFileSync(transcript, batch.map(line).join(''));
+      assert.equal((await runHook('capture.js', { session_id: name, cwd: repo, transcript_path: transcript }, env)).code, 0);
+    }
+    assert.equal(stub.requests.length, batches.length);
+    return JSON.parse(stub.requests.at(-1).body).content.trim().split('\n').map((l) => JSON.parse(l));
+  }
+
+  const notice = (uuid) => ({
+    type: 'user',
+    uuid,
+    origin: { kind: 'task-notification' },
+    message: { role: 'user', content: '<task-notification>\n<task-type>queued-remote-notifications</task-type>\n<status>pending</status>\n<summary>1 unread notification (scheduled trigger: 1)</summary>\nCall ReadNotifications now.\n</task-notification>' },
+  });
+  const readCall = (uuid) => ({ type: 'assistant', uuid, message: { content: [{ type: 'tool_use', id: `toolu_${uuid}`, name: 'ReadNotifications', input: {} }] } });
+  const readResult = (uuid, notifications) => ({
+    type: 'user',
+    uuid,
+    toolUseResult: { notifications, remaining: 0 },
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_c1', content: '[SYSTEM NOTIFICATION - NOT USER INPUT] 1 notification' }] },
+  });
+
+  test('a scheduled task is saved as its stored prompt with Claude\'s reply, and the notice that delivered it is not', async (t) => {
+    const sent = await capture(t, 'cloud-scheduled-task', [
+      notice('n1'),
+      readCall('c1'),
+      readResult('r1', [{ notification_id: 'x1', origin: 'trigger_fire', content: 'Check the release notes.\n<system-reminder>This task fired at Sun 2026-12-06 09:00:00 UTC.</system-reminder>' }]),
+      { type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'The release notes are ready: 12 changes.' }] } },
+    ]);
+    const prompt = sent.find((e) => e.uuid === 'r1:notifications');
+    assert.ok(prompt, 'the scheduled task is captured');
+    assert.equal(prompt.type, 'user');
+    assert.equal(prompt.isMeta, undefined);
+    assert.equal(prompt.message.content, 'Scheduled task: Check the release notes.');
+    assert.ok(sent.some((e) => e.uuid === 'a1'), 'the reply is captured');
+    assert.equal(sent.some((e) => e.uuid === 'n1'), false, 'the delivery notice is not captured');
+  });
+
+  test('a queued message names where it came from, and a background task\'s result stays out', async (t) => {
+    const sent = await capture(t, 'cloud-queued-message', [
+      { type: 'user', uuid: 'u1', origin: { kind: 'human' }, message: { content: 'Watch the changelog pull request.' } },
+      { type: 'assistant', uuid: 'a0', message: { content: [{ type: 'text', text: 'Watching it.' }] } },
+    ], [
+      notice('n1'),
+      readCall('c1'),
+      readResult('r1', [{ notification_id: 'x2', origin: 'github_webhook', content: 'Sam commented: please rename the button.' }]),
+      { type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'Renamed the button.' }] } },
+      { type: 'user', uuid: 'b1', origin: { kind: 'task-notification' }, message: { content: '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>' } },
+      { type: 'assistant', uuid: 'a2', message: { content: [{ type: 'text', text: 'The background check finished.' }] } },
+    ]);
+    assert.equal(sent.find((e) => e.uuid === 'r1:notifications').message.content, 'Notification (github_webhook): Sam commented: please rename the button.');
+    assert.ok(sent.some((e) => e.uuid === 'a1'));
+    assert.equal(sent.some((e) => e.uuid === 'b1' || e.uuid === 'a2'), false, 'a background task result is still left out');
   });
 });
 

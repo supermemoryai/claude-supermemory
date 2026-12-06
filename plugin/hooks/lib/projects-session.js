@@ -1,12 +1,13 @@
 // The threads of a Claude Code project (claude.ai/code projects) don't talk
 // like a terminal session. After the first message, each message reaches a
-// thread as a relay that Claude Code marks isMeta, and Claude answers through
+// thread as a relay that Claude Code marks isMeta, or, when it arrives while
+// Claude is working, as a queued_command attachment; and Claude answers through
 // the project's message tools (post_message and the like) instead of reply
-// text. Supermemory's session parser skips isMeta prompts and tool calls, so a
-// thread's turns arrive empty and nothing is filed. For entries Claude Code
-// marks projectsSession, a relay is sent as an ordinary prompt and each message
-// Claude sent through a project tool is added after its tool call as reply
-// text. Every other session is sent unchanged.
+// text. Supermemory's session parser skips isMeta prompts, attachments and tool
+// calls, so a thread's turns arrive empty and nothing is filed. For entries
+// Claude Code marks projectsSession, a relay is sent as an ordinary prompt and
+// each message Claude sent through a project tool is added after its tool call
+// as reply text. Every other session is sent unchanged.
 
 const PROJECTS_SERVER = 'hearthbot';
 // Tools that send words to a person or another session, with the label each
@@ -18,13 +19,42 @@ const SENT_LABELS = new Map([
   ['message_thread', 'To another thread: '],
 ]);
 
+function isRelayOrigin(origin) {
+  return (
+    origin?.kind === 'task-notification' && origin.subkind === 'projects-relay'
+  );
+}
+
 function isProjectsRelay(entry) {
   return (
     entry?.projectsSession === true &&
     entry.type === 'user' &&
-    entry.origin?.kind === 'task-notification' &&
-    entry.origin.subkind === 'projects-relay'
+    isRelayOrigin(entry.origin)
   );
+}
+
+// A relay queued while Claude was working, as the prompt it was; null for any other entry.
+function queuedRelay(entry) {
+  const queued = entry?.attachment;
+  if (entry?.type !== 'attachment' || queued?.type !== 'queued_command') {
+    return null;
+  }
+  if (!isRelayOrigin(queued.origin)) return null;
+  const content = queued.prompt;
+  const empty =
+    typeof content === 'string' ? !content.trim() : !Array.isArray(content);
+  if (empty) return null;
+  return {
+    type: 'user',
+    uuid: entry.uuid,
+    parentUuid: entry.parentUuid,
+    sessionId: entry.sessionId,
+    timestamp: entry.timestamp,
+    isSidechain: entry.isSidechain,
+    projectsSession: true,
+    origin: queued.origin,
+    message: { role: 'user', content },
+  };
 }
 
 function decisionText(input) {
@@ -65,6 +95,8 @@ function projectsEntries(entry) {
     const { isMeta: _isMeta, ...prompt } = entry;
     return [prompt];
   }
+  const queued = queuedRelay(entry);
+  if (queued) return [queued];
   const content = entry.message?.content;
   if (entry.type !== 'assistant' || !Array.isArray(content)) return [entry];
   const texts = content.map(sentText).filter(Boolean);

@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { atomicWriteJson } = require('./session-state');
 const { redactSecrets } = require('./redact');
 const { projectsEntries } = require('./projects-session');
+const { notificationEntries } = require('./remote-notifications');
 const { isHostNotificationEntry } = require('./session-scope');
 const {
   cleanContent,
@@ -119,7 +120,7 @@ function hashPrefix(fd, len) {
   return sha256(buf);
 }
 
-// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands. Project-thread entries are reshaped first (projects-session.js).
+// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands. Project-thread entries and cloud notifications are reshaped first (projects-session.js, remote-notifications.js).
 function filterRecords(lines, cursor, options) {
   let hidden = Boolean(cursor.hidden);
   let pendingReply = cursor.pendingReply || '';
@@ -131,7 +132,8 @@ function filterRecords(lines, cursor, options) {
       if (!hidden) kept.push(redactText(line));
       continue;
     }
-    for (const entry of projectsEntries(parsed)) {
+    const entries = projectsEntries(parsed).flatMap(notificationEntries);
+    for (const entry of entries) {
       if (startsTurn(entry)) {
         hidden =
           isFullyPrivate(getTextFromEntry(entry)) ||

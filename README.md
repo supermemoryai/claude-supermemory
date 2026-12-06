@@ -211,16 +211,25 @@ project don't load plugins installed on your machine. To remember them too:
 A cloud VM reaches the internet only through the proxy named in `HTTPS_PROXY`,
 which Node's built-in `fetch` ignores, so in a cloud session the plugin sends
 its requests through that proxy. That also means the key can stay out of the
-VM: save it as a network secret for `api.supermemory.ai` (Bearer) and set
-`SUPERMEMORY_CC_API_KEY` to any placeholder; the proxy replaces the header
-before the request leaves.
+VM: save it as a network secret (Bearer) for both `api.supermemory.ai` and
+`mcp.supermemory.ai`, and set `SUPERMEMORY_CC_API_KEY` to any placeholder; the
+proxy replaces the header before the request leaves. The secret alone opens
+those two hosts, and without `mcp.supermemory.ai` captures still work but the
+plugin's search tools fail to connect.
 
 In a project thread, messages after the first arrive as relays that Claude
-Code marks as system entries, and Claude answers through the project's message
-tools rather than reply text. Supermemory's session parser skips both, so the
-plugin sends a relay as an ordinary prompt and adds each message Claude sent
-(a post, a decision it asked for, a note to the coordinator) as reply text.
-Progress checklists and status notes are left as they are.
+Code marks as system entries (or, when one arrives while Claude is working, as
+a queued-command attachment), and Claude answers through the project's message
+tools rather than reply text. Supermemory's session parser skips all of these,
+so the plugin sends a relay as an ordinary prompt and adds each message Claude
+sent (a post, a decision it asked for, a note to the coordinator) as reply
+text. Progress checklists and status notes are left as they are.
+
+In any cloud session, a scheduled task or a message queued for the session
+arrives as a `<task-notification>` that asks Claude to call `ReadNotifications`,
+and the stored text comes back in that tool's result. The notice stays out like
+any task notification, and the plugin adds the notifications that were read as
+one prompt (`Scheduled task: …`), so the turn is saved with Claude's reply.
 
 A cloud session or project thread starts in a workspace folder that holds the
 cloned repositories. When that folder holds one repository, the plugin uses
