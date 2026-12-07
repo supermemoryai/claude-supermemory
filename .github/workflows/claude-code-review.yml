@@ -18,7 +18,7 @@ jobs:
     #   github.event.pull_request.user.login == 'new-developer' ||
     #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
 
-    runs-on: "peak-ubuntu-24.04-4"
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
