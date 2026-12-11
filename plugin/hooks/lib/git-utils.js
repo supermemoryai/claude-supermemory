@@ -1,7 +1,8 @@
 const { execSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 
-function getGitRoot(cwd) {
+function findGitRoot(cwd) {
   const isolateWorktrees = process.env.SUPERMEMORY_ISOLATE_WORKTREES === 'true';
 
   try {
@@ -47,6 +48,33 @@ function getGitRoot(cwd) {
   } catch {
     return null;
   }
+}
+
+// Cloud sessions and Claude Code project threads start in a workspace folder
+// that holds the cloned repositories, not inside one. That folder has the same
+// path on every cloud VM, so a path-based identity would put every cloud
+// session in one container. When it holds exactly one repository, use that.
+function findWorkspaceRepo(cwd) {
+  if (process.env.CLAUDE_CODE_REMOTE !== 'true') return null;
+  try {
+    const repos = fs
+      .readdirSync(cwd, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          fs.existsSync(path.join(cwd, entry.name, '.git')),
+      );
+    return repos.length === 1 ? path.join(cwd, repos[0].name) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getGitRoot(cwd) {
+  const root = findGitRoot(cwd);
+  if (root) return root;
+  const repo = findWorkspaceRepo(cwd);
+  return repo ? findGitRoot(repo) : null;
 }
 
 module.exports = { getGitRoot };

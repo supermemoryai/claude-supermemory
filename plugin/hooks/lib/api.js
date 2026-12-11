@@ -1,3 +1,4 @@
+const { getFetch, cloudAwareFetch } = require('./proxy-fetch');
 const { resolveApiVersion } = require('./settings');
 
 const AGENT_SUPPORTING_CONTEXT = `Shared coding-agent memory for one software repository.
@@ -31,7 +32,8 @@ async function post(
   body,
   timeoutMs = REQUEST_TIMEOUT_MS,
 ) {
-  const response = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
+  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
+  const response = await getFetch(url)(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -77,6 +79,7 @@ function sdkClient(baseUrl, apiKey, options, headers = {}) {
     headers: { 'x-sm-source': 'claude-code', ...headers },
     timeoutInSeconds: (options.timeoutMs ?? REQUEST_TIMEOUT_MS) / 1000,
     maxRetries: 0,
+    fetch: cloudAwareFetch,
   });
 }
 

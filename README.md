@@ -191,6 +191,60 @@ For swarms that replay one task across many sessions, two local indexes in
   failed or timed-out search is never cached. Opt out with `dedupeRecallQueries: false` /
   `SUPERMEMORY_DEDUPE_RECALL_QUERIES=false`.
 
+### Cloud sessions and Claude Code projects
+
+Cloud sessions (Claude Code on the web) and the threads of a Claude Code
+project don't load plugins installed on your machine. To remember them too:
+
+1. Add the plugin to your claude.ai account at
+   [claude.ai/customize/plugins](https://claude.ai/customize/plugins): **Add**,
+   then add the `supermemoryai/claude-supermemory` marketplace and turn on
+   `supermemory`. On a machine where you already installed it with `/plugin`,
+   Claude Code keeps that copy and skips the synced one.
+2. In the cloud environment the sessions use, add `SUPERMEMORY_CC_API_KEY` to
+   its environment variables. A cloud VM has no browser to finish a login in,
+   so the plugin doesn't try one there; without a key it says so and the
+   session continues without memory.
+3. Allow `api.supermemory.ai` and `mcp.supermemory.ai` in the environment's
+   network access.
+
+A cloud VM reaches the internet only through the proxy named in `HTTPS_PROXY`,
+which Node's built-in `fetch` ignores, so in a cloud session the plugin sends
+its requests through that proxy. That also means the key can stay out of the
+VM: save it as a network secret (Bearer) for both `api.supermemory.ai` and
+`mcp.supermemory.ai`, and set `SUPERMEMORY_CC_API_KEY` to any placeholder; the
+proxy replaces the header before the request leaves. The secret alone opens
+those two hosts, and without `mcp.supermemory.ai` captures still work but the
+plugin's search tools fail to connect.
+
+In a project thread, messages after the first arrive as relays that Claude
+Code marks as system entries (or, when one arrives while Claude is working, as
+a queued-command attachment), and Claude answers through the project's message
+tools rather than reply text. Supermemory's session parser skips all of these,
+so the plugin sends a relay as an ordinary prompt and adds each message Claude
+sent (a post, a decision it asked for, a note to the coordinator) as reply
+text. Progress checklists and status notes are left as they are. A thread's
+opening wake and brief arrive appended to its session context (the project's
+instructions and memory); the plugin sends that opening as the thread's first
+prompt, and leaves the session context itself out of the capture.
+
+In any cloud session, a scheduled task or a message queued for the session
+arrives as a `<task-notification>` that asks Claude to call `ReadNotifications`,
+and the stored text comes back in that tool's result. The notice stays out like
+any task notification, and the plugin adds the notifications that were read as
+one prompt (`Scheduled task: …`), so the turn is saved with Claude's reply.
+
+A cloud session or project thread starts in a workspace folder that holds the
+cloned repositories. When that folder holds one repository, the plugin uses
+that repository's container, the same one your machine uses. With several, set
+`SUPERMEMORY_REPO_TAG` in the environment to pick one. A project's chat has no
+repository at all; to give it a container, put a `config.json` such as
+`{"repoContainerTag": "repo_my_app__…"}` in `.supermemory-claude/` inside the
+project's files folder (`/mnt/project-files`), which every session of the
+project shares. A repository's own `.claude/.supermemory-claude/config.json`
+still wins in a thread that has one. Captures from the cloud
+carry `sm_claude_code_remote: true` and `sm_claude_code_entrypoint` metadata.
+
 ## Configuration
 
 ### Environment variables

@@ -4,6 +4,8 @@ const os = require('node:os');
 const { createHash } = require('node:crypto');
 const { atomicWriteJson } = require('./session-state');
 const { redactSecrets } = require('./redact');
+const { openingPrompt, projectsEntries } = require('./projects-session');
+const { notificationEntries } = require('./remote-notifications');
 const { isHostNotificationEntry } = require('./session-scope');
 const {
   cleanContent,
@@ -67,20 +69,25 @@ function parseLine(line) {
   }
 }
 
-// Without a cursor, start after the legacy UUID tracker, or at the latest turn, so pre-install history is never uploaded.
+// Without a cursor, start after the legacy UUID tracker, or at the latest turn, so pre-install history is never uploaded. In a project thread a prompt with no reply yet (the opening brief, then the first message) belongs with the next one.
 function bootstrapOffset(fd, size, sessionId) {
   if (size === 0) return 0;
   const buf = Buffer.alloc(size);
   fs.readSync(fd, buf, 0, size, 0);
   const lastUuid = getLastCapturedUuid(sessionId);
   let latestTurn = 0;
+  let replied = true;
   let start = 0;
   while (start < size) {
     const newline = buf.indexOf(0x0a, start);
     if (newline === -1) break;
     const entry = parseLine(buf.subarray(start, newline).toString('utf8'));
     if (lastUuid && entry?.uuid === lastUuid) return newline + 1;
-    if (startsTurn(entry)) latestTurn = start;
+    if (startsTurn(entry) || openingPrompt(entry)) {
+      if (replied || entry.projectsSession !== true) latestTurn = start;
+      replied = false;
+    }
+    if (entry?.type === 'assistant') replied = true;
     start = newline + 1;
   }
   return latestTurn;
@@ -118,37 +125,40 @@ function hashPrefix(fd, len) {
   return sha256(buf);
 }
 
-// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands.
+// Drops fully private and host-notification turns and redacts the rest; a reply missing from the file is sent from the Stop input and skipped when it lands. Project-thread entries and cloud notifications are reshaped first (projects-session.js, remote-notifications.js).
 function filterRecords(lines, cursor, options) {
   let hidden = Boolean(cursor.hidden);
   let pendingReply = cursor.pendingReply || '';
   let lastReply = cursor.lastReply || '';
   const kept = [];
   for (const line of lines) {
-    const entry = parseLine(line);
-    if (!entry) {
+    const parsed = parseLine(line);
+    if (!parsed) {
       if (!hidden) kept.push(redactText(line));
       continue;
     }
-    if (startsTurn(entry)) {
-      hidden =
-        isFullyPrivate(getTextFromEntry(entry)) ||
-        (!options.captureSubagents && isHostNotificationEntry(entry));
-      pendingReply = '';
-    }
-    if (hidden) continue;
-    if (entry.type === 'assistant') {
-      const text = replyText(entry);
-      if (text) {
-        const hash = sha256(text);
-        lastReply = hash;
-        if (hash === pendingReply) {
-          pendingReply = '';
-          continue;
+    const entries = projectsEntries(parsed).flatMap(notificationEntries);
+    for (const entry of entries) {
+      if (startsTurn(entry)) {
+        hidden =
+          isFullyPrivate(getTextFromEntry(entry)) ||
+          (!options.captureSubagents && isHostNotificationEntry(entry));
+        pendingReply = '';
+      }
+      if (hidden) continue;
+      if (entry.type === 'assistant') {
+        const text = replyText(entry);
+        if (text) {
+          const hash = sha256(text);
+          lastReply = hash;
+          if (hash === pendingReply) {
+            pendingReply = '';
+            continue;
+          }
         }
       }
+      kept.push(JSON.stringify(entry, redactValue));
     }
-    kept.push(JSON.stringify(entry, redactValue));
   }
 
   const finalText = cleanContent(options.lastAssistantMessage);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -76,7 +77,7 @@ function makeRepo(t, name = 'Example Project') {
   return { repo, git, home };
 }
 
-function readTags(cwd, home) {
+function readTags(cwd, home, env = {}) {
   const modulePath = join(HOOKS_DIR, 'lib', 'container-tag.js');
   const script = `
     const tags = require(${JSON.stringify(modulePath)});
@@ -88,13 +89,20 @@ function readTags(cwd, home) {
   const result = spawnSync('node', ['-e', script, cwd], {
     cwd,
     encoding: 'utf-8',
-    env: { ...process.env, HOME: home, USERPROFILE: home },
+    env: {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !HOST_ENV.test(key)),
+      ),
+      HOME: home,
+      USERPROFILE: home,
+      ...env,
+    },
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
 
-const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
+const HOST_ENV = /^(CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_PROJECTS_SESSION|CLAUDE_CODE_REMOTE|CLAUDE_CODE_SESSION_ATTENDED|CONDUCTOR_.*|VK_WORKSPACE_ID|SUPERMEMORY_(CAPTURE|DEDUPE)_.*)$/;
 
 function runHook(name, input, env = {}) {
   const hostless = Object.fromEntries(
@@ -179,6 +187,34 @@ describe('container tags', () => {
     assert.match(base, /^repo_local_only__/);
     assert.equal(readTags(join(workspaces, 'berlin'), home).tag, base);
     assert.equal(readTags(join(workspaces, 'tokyo'), home).tag, base);
+  });
+
+  test('a cloud session started in a workspace folder holding one repository uses that repository', (t) => {
+    const { repo, home } = makeRepo(t);
+    const workspace = join(repo, '..');
+    const cloud = { CLAUDE_CODE_REMOTE: 'true' };
+    assert.deepEqual(readTags(workspace, home, cloud), readTags(repo, home));
+    assert.notEqual(readTags(workspace, home).tag, readTags(repo, home).tag);
+  });
+
+  test('a cloud workspace folder reads the project config of its one repository', (t) => {
+    const { repo, git, home } = makeRepo(t);
+    const configDir = join(git(['rev-parse', '--show-toplevel']), '.claude', '.supermemory-claude');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ repoContainerTag: 'team_tag' }));
+    assert.equal(readTags(join(repo, '..'), home, { CLAUDE_CODE_REMOTE: 'true' }).tag, 'team_tag');
+  });
+
+  test('a cloud workspace folder holding several repositories keeps the folder identity', (t) => {
+    const { repo, home } = makeRepo(t);
+    const workspace = join(repo, '..');
+    const second = join(workspace, 'second');
+    mkdirSync(second);
+    spawnSync('git', ['init'], { cwd: second });
+    assert.equal(
+      readTags(workspace, home, { CLAUDE_CODE_REMOTE: 'true' }).tag,
+      readTags(workspace, home).tag,
+    );
   });
 
   test('honors the project-config override', (t) => {
@@ -462,6 +498,30 @@ describe('session-start hook', () => {
   });
 });
 
+describe('session-start hook in a cloud session', () => {
+  test('without a key it says how to add one to the cloud environment instead of opening a browser login', async (t) => {
+    const { repo } = makeRepo(t);
+    const home = makeTempDir(t, 'cloud-home');
+    const started = Date.now();
+    const { code, stdout } = await runHook(
+      'session-start.js',
+      { session_id: 'cloud-1', cwd: repo, source: 'startup' },
+      {
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CODE_REMOTE: 'true',
+        SUPERMEMORY_CC_API_KEY: '',
+      },
+    );
+    assert.equal(code, 0);
+    assert.ok(Date.now() - started < 10000, 'did not wait for a browser login');
+    const output = JSON.parse(stdout);
+    assert.match(output.hookSpecificOutput.additionalContext, /SUPERMEMORY_CC_API_KEY/);
+    assert.match(output.hookSpecificOutput.additionalContext, /cloud environment/);
+    assert.equal(existsSync(join(home, '.supermemory-claude', 'oauth-client.json')), false);
+  });
+});
+
 describe('transcript turn boundaries', () => {
   const prompt = { type: 'user', uuid: 'u1', message: { content: 'Opening prompt' } };
   const toolUse = {
@@ -653,7 +713,7 @@ describe('v5 session capture', () => {
     message: { content: [{ type: 'text', text }] },
   });
 
-  async function setup(t, name) {
+  async function setup(t, name, extraEnv = {}) {
     const { repo, home } = makeRepo(t);
     mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
     writeFileSync(join(home, '.supermemory-claude', 'credentials.json'),
@@ -664,7 +724,7 @@ describe('v5 session capture', () => {
       res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
     });
     const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url,
-      SUPERMEMORY_API_VERSION: 'v5' };
+      SUPERMEMORY_API_VERSION: 'v5', ...extraEnv };
     const run = (extra = {}) => runHook('capture.js',
       { session_id: name, cwd: repo, transcript_path: transcript, ...extra }, env);
     const sent = () => stub.requests.map((request) => JSON.parse(request.body));
@@ -717,6 +777,24 @@ describe('v5 session capture', () => {
     assert.equal(sent().length, 2);
     assert.doesNotMatch(sent()[1].content, /three steps/);
     assert.match(sent()[1].content, /Mostly timing\./);
+  });
+
+  test('a capture from a cloud project thread records where it ran', async (t) => {
+    const { transcript, run, sent } = await setup(t, 'v5-cloud', {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_ENTRYPOINT: 'remote_projects',
+    });
+    writeFileSync(transcript, line(user('u1', 'plan the release')) + line(reply('a1', 'Three steps.')));
+    assert.equal((await run()).code, 0);
+    assert.equal(sent()[0].metadata.sm_claude_code_remote, true);
+    assert.equal(sent()[0].metadata.sm_claude_code_entrypoint, 'remote_projects');
+  });
+
+  test('a local capture carries no cloud marker', async (t) => {
+    const { transcript, run, sent } = await setup(t, 'v5-local');
+    writeFileSync(transcript, line(user('u1', 'plan the release')) + line(reply('a1', 'Three steps.')));
+    await run();
+    assert.equal(sent()[0].metadata.sm_claude_code_remote, undefined);
   });
 
   test('a session without a cursor starts at its latest turn', async (t) => {
@@ -1378,5 +1456,372 @@ describe('statusline rendering', () => {
       getStatusLabel({ context: { ...context, memoryItemsLoaded: 0 } }, now),
       'ready',
     );
+  });
+});
+
+describe('cloud proxy fetch', () => {
+  const { bypassesProxy, getFetch, proxyFor } = require(
+    '../plugin/hooks/lib/proxy-fetch.js',
+  );
+  const CLOUD = {
+    CLAUDE_CODE_REMOTE: 'true',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
+  };
+
+  test('uses the proxy only in a cloud session, for https targets', () => {
+    const target = 'https://api.supermemory.ai/v3/profile';
+    assert.equal(proxyFor(target, { HTTPS_PROXY: CLOUD.HTTPS_PROXY }), null);
+    assert.equal(proxyFor(target, { CLAUDE_CODE_REMOTE: 'true' }), null);
+    assert.equal(proxyFor('http://127.0.0.1:3000/x', CLOUD), null);
+    assert.equal(proxyFor(target, CLOUD)?.href, 'http://127.0.0.1:9/');
+    assert.equal(
+      proxyFor(target, { CLAUDE_CODE_REMOTE: 'true', https_proxy: 'x' }),
+      null,
+    );
+    assert.equal(getFetch(target, {}), globalThis.fetch);
+  });
+
+  test('honours NO_PROXY', () => {
+    assert.equal(bypassesProxy('api.supermemory.ai', ''), false);
+    assert.equal(bypassesProxy('api.supermemory.ai', '*'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', 'supermemory.ai'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', '.supermemory.ai'), true);
+    assert.equal(bypassesProxy('api.supermemory.ai', 'localhost, 127.0.0.1'), false);
+    assert.equal(bypassesProxy('notsupermemory.ai', 'supermemory.ai'), false);
+    assert.equal(
+      proxyFor('https://api.supermemory.ai/', {
+        ...CLOUD,
+        NO_PROXY: 'api.supermemory.ai:443',
+      }),
+      null,
+    );
+  });
+
+  const openssl = spawnSync('openssl', ['version']).status === 0;
+
+  test(
+    'tunnels a request through the proxy and returns the response',
+    { skip: !openssl && 'openssl not available' },
+    async (t) => {
+      const https = require('node:https');
+      const net = require('node:net');
+      const dir = join(tmpdir(), `sm-proxy-${process.pid}-${Date.now()}`);
+      mkdirSync(dir, { recursive: true });
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const made = spawnSync('openssl', [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+        '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'),
+      ]);
+      assert.equal(made.status, 0, String(made.stderr));
+      const cert = readFileSync(join(dir, 'cert.pem'));
+
+      const seen = [];
+      const target = https.createServer(
+        { key: readFileSync(join(dir, 'key.pem')), cert },
+        (req, res) => {
+          let body = '';
+          req.on('data', (c) => {
+            body += c;
+          });
+          req.on('end', () => {
+            seen.push({
+              method: req.method,
+              url: req.url,
+              auth: req.headers.authorization,
+              body,
+            });
+            res.writeHead(201, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'doc_1', status: 'queued' }));
+          });
+        },
+      );
+      const tunnels = [];
+      let refuse = false;
+      const proxy = http.createServer();
+      proxy.on('connect', (req, client) => {
+        tunnels.push(req.url);
+        if (refuse) {
+          client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+          return;
+        }
+        const [, port] = req.url.split(':');
+        const upstream = net.connect(Number(port), '127.0.0.1', () => {
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          upstream.pipe(client);
+          client.pipe(upstream);
+        });
+      });
+      await new Promise((r) => target.listen(0, '127.0.0.1', r));
+      await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+      t.after(() => {
+        target.close();
+        proxy.close();
+      });
+
+      const url = `https://localhost:${target.address().port}/v3/documents`;
+      const env = {
+        CLAUDE_CODE_REMOTE: 'true',
+        HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      };
+      const fetchViaProxy = getFetch(url, env, { ca: cert });
+      assert.notEqual(fetchViaProxy, globalThis.fetch);
+
+      const res = await fetchViaProxy(url, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer sm_test', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'hello' }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(res.status, 201);
+      assert.deepEqual(await res.json(), { id: 'doc_1', status: 'queued' });
+      assert.deepEqual(tunnels, [`localhost:${target.address().port}`]);
+      assert.deepEqual(seen, [
+        {
+          method: 'POST',
+          url: '/v3/documents',
+          auth: 'Bearer sm_test',
+          body: '{"content":"hello"}',
+        },
+      ]);
+
+      refuse = true;
+      await assert.rejects(
+        fetchViaProxy(url, { signal: AbortSignal.timeout(5000) }),
+        (err) => err.code === 'ERR_PROXY_TUNNEL',
+      );
+    },
+  );
+});
+
+describe('Claude Code project threads', () => {
+  const line = (entry) => `${JSON.stringify(entry)}\n`;
+  const tool = (name, input) => ({ type: 'tool_use', id: `toolu_${name}`, name, input });
+  const said = (entry) => entry.message.content.filter((b) => b.type === 'text').map((b) => b.text);
+
+  async function capture(t, name, projectsSession) {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const mark = projectsSession ? { projectsSession: true } : {};
+    const entries = [
+      { type: 'user', uuid: 'w1', origin: { kind: 'human' }, message: { content: '<wake reason="mention">Sam asked: set up the plugin.</wake>' } },
+      { type: 'assistant', uuid: 'a1', message: { content: [tool('mcp__hearthbot__update_progress_checklist', { text: '✱ Set up the plugin' })] } },
+      { type: 'assistant', uuid: 'a2', message: { content: [tool('mcp__hearthbot__post_message', { text: 'The plugin is set up for the docs site.' })] } },
+      { type: 'user', uuid: 'r1', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_mcp__hearthbot__post_message', content: '{"message_id":"m1"}' }] } },
+      { type: 'user', uuid: 's1', isMeta: true, message: { content: '<system-note>Thread state: the user last wrote 0m ago.</system-note>' } },
+      { type: 'user', uuid: 'q1', isMeta: true, origin: { kind: 'task-notification', subkind: 'projects-relay' }, message: { content: '<relay from="coordinator"><cited author="user" name="Sam">Now test it on the blog too.</cited></relay>' } },
+      { type: 'assistant', uuid: 'a3', message: { content: [
+        tool('mcp__hearthbot__request_decision', { question: 'Test the blog today or tomorrow?', options: [{ label: 'Today', consequence: 'Runs now.' }, { label: 'Tomorrow', consequence: 'Runs at 9 AM.' }], recommended: 0 }),
+        tool('mcp__hearthbot__message_coordinator', { text: 'Asked Sam when to test the blog.' }),
+      ] } },
+      { type: 'attachment', uuid: 'n2', attachment: { type: 'queued_command', commandMode: 'prompt', isMeta: true, prompt: '<system-note>Thread state: the user last wrote 1m ago.</system-note>' } },
+      { type: 'attachment', uuid: 'q2', attachment: { type: 'queued_command', commandMode: 'prompt', isMeta: true, origin: { kind: 'task-notification', subkind: 'projects-relay' }, prompt: '<relay from="coordinator"><cited author="user" name="Sam">Also add the changelog.</cited></relay>' } },
+      { type: 'assistant', uuid: 'a4', message: { content: [tool('mcp__hearthbot__post_message', { text: 'The changelog is added too.' })] } },
+    ].map((entry) => ({ ...entry, ...mark }));
+    const transcript = join(makeTempDir(t, name), 'session.jsonl');
+    writeFileSync(transcript, entries.map(line).join(''));
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    assert.equal((await runHook('capture.js', { session_id: name, cwd: repo, transcript_path: transcript }, env)).code, 0);
+    assert.equal(stub.requests.length, 1);
+    return JSON.parse(stub.requests[0].body).content.trim().split('\n').map((l) => JSON.parse(l));
+  }
+
+  test('a relayed message is sent as a prompt and the messages Claude posted are sent as its reply', async (t) => {
+    const sent = await capture(t, 'projects-thread', true);
+    const relay = sent.find((e) => e.uuid === 'q1');
+    assert.ok(relay, 'the relayed message is captured');
+    assert.equal(relay.isMeta, undefined);
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a2:sent')), ['The plugin is set up for the docs site.']);
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a3:sent')), [
+      'Decision asked: Test the blog today or tomorrow?\n1. Today: Runs now. (recommended)\n2. Tomorrow: Runs at 9 AM.',
+      'To the coordinator: Asked Sam when to test the blog.',
+    ]);
+    assert.equal(sent.find((e) => e.uuid === 'a1:sent'), undefined, 'a progress checklist is not turned into a reply');
+    assert.equal(sent.find((e) => e.uuid === 's1').isMeta, true, 'a thread-state note stays a system note');
+  });
+
+  test('a message relayed while Claude was working is sent as a prompt, and a queued thread-state note is not', async (t) => {
+    const sent = await capture(t, 'projects-thread-queued', true);
+    const relay = sent.find((e) => e.uuid === 'q2');
+    assert.equal(relay.type, 'user');
+    assert.equal(relay.isMeta, undefined);
+    assert.equal(relay.message.content, '<relay from="coordinator"><cited author="user" name="Sam">Also add the changelog.</cited></relay>');
+    assert.equal(sent.find((e) => e.uuid === 'n2').type, 'attachment', 'the queued thread-state note is left as it was');
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a4:sent')), ['The changelog is added too.']);
+  });
+
+  test('a thread\'s opening brief is sent as its first prompt, without the project instructions around it', async (t) => {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const context = [
+      '<session-context nonce="c0ffee">',
+      '<project-instructions>Project rule: ship on Fridays.</project-instructions>',
+      '<project-memory>A note that quotes </session-context> and </session-context nonce="other"> in passing.</project-memory>',
+      '</session-context nonce="c0ffee">',
+      '<wake reason="spawn"><thread ts="t1"><message from="system" role="initiator">New thread</message></thread></wake>',
+      '<relay from="coordinator" reason="spawn"><cited author="user" name="Sam">Set up the plugin for the docs site.</cited><note>Start with the release notes.</note></relay>',
+    ].join('\n');
+    const entries = [
+      { type: 'user', uuid: 'ctx', isMeta: true, projectsSession: true, message: { role: 'user', content: context } },
+      { type: 'user', uuid: 'w1', origin: { kind: 'human' }, projectsSession: true, message: { content: '<wake reason="mention">Sam: please hurry.</wake>' } },
+      { type: 'assistant', uuid: 'a1', projectsSession: true, message: { content: [tool('mcp__hearthbot__post_message', { text: 'The plugin is set up for the docs site.' })] } },
+    ];
+    const transcript = join(makeTempDir(t, 'projects-opening'), 'session.jsonl');
+    writeFileSync(transcript, entries.map(line).join(''));
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    assert.equal((await runHook('capture.js', { session_id: 'projects-opening', cwd: repo, transcript_path: transcript }, env)).code, 0);
+    assert.equal(stub.requests.length, 1);
+    const sent = JSON.parse(stub.requests[0].body).content.trim().split('\n').map((l) => JSON.parse(l));
+
+    const opening = sent.find((e) => e.uuid === 'ctx:opening');
+    assert.ok(opening, 'the opening brief is captured on the first save');
+    assert.equal(opening.type, 'user');
+    assert.equal(opening.isMeta, undefined);
+    assert.match(opening.message.content, /^<wake reason="spawn">/);
+    assert.match(opening.message.content, /Start with the release notes\./);
+    assert.doesNotMatch(opening.message.content, /Project rule|A note that quotes/);
+    assert.equal(sent.some((e) => e.uuid === 'ctx'), false, 'the project instructions and memory are not sent');
+    assert.ok(sent.some((e) => e.uuid === 'w1'), 'the first message from a person follows it');
+    assert.deepEqual(said(sent.find((e) => e.uuid === 'a1:sent')), ['The plugin is set up for the docs site.']);
+  });
+
+  test('a session outside a project is sent unchanged', async (t) => {
+    const sent = await capture(t, 'terminal-session', false);
+    assert.equal(sent.find((e) => e.uuid === 'q1')?.isMeta, true);
+    assert.equal(sent.find((e) => e.uuid === 'q2')?.type, 'attachment');
+    assert.equal(sent.some((e) => String(e.uuid).endsWith(':sent')), false);
+  });
+});
+
+describe('cloud scheduled tasks and queued messages', () => {
+  const line = (entry) => `${JSON.stringify(entry)}\n`;
+
+  // Each batch is appended to the transcript and captured, as at the end of each turn; returns what the last capture sent.
+  async function capture(t, name, ...batches) {
+    const { repo } = makeRepo(t);
+    const home = makeAuthedHome(t);
+    const stub = await startStubServer(t, (record, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ id: 'doc_v5', status: 'queued' }));
+    });
+    const transcript = join(makeTempDir(t, name), 'session.jsonl');
+    writeFileSync(transcript, '');
+    const env = { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url, SUPERMEMORY_API_VERSION: 'v5' };
+    for (const batch of batches) {
+      appendFileSync(transcript, batch.map(line).join(''));
+      assert.equal((await runHook('capture.js', { session_id: name, cwd: repo, transcript_path: transcript }, env)).code, 0);
+    }
+    assert.equal(stub.requests.length, batches.length);
+    return JSON.parse(stub.requests.at(-1).body).content.trim().split('\n').map((l) => JSON.parse(l));
+  }
+
+  const notice = (uuid) => ({
+    type: 'user',
+    uuid,
+    origin: { kind: 'task-notification' },
+    message: { role: 'user', content: '<task-notification>\n<task-type>queued-remote-notifications</task-type>\n<status>pending</status>\n<summary>1 unread notification (scheduled trigger: 1)</summary>\nCall ReadNotifications now.\n</task-notification>' },
+  });
+  const readCall = (uuid) => ({ type: 'assistant', uuid, message: { content: [{ type: 'tool_use', id: `toolu_${uuid}`, name: 'ReadNotifications', input: {} }] } });
+  const readResult = (uuid, notifications) => ({
+    type: 'user',
+    uuid,
+    toolUseResult: { notifications, remaining: 0 },
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_c1', content: '[SYSTEM NOTIFICATION - NOT USER INPUT] 1 notification' }] },
+  });
+
+  test('a scheduled task is saved as its stored prompt with Claude\'s reply, and the notice that delivered it is not', async (t) => {
+    const sent = await capture(t, 'cloud-scheduled-task', [
+      notice('n1'),
+      readCall('c1'),
+      readResult('r1', [{ notification_id: 'x1', origin: 'trigger_fire', content: 'Check the release notes.\n<system-reminder>This task fired at Sun 2026-12-06 09:00:00 UTC.</system-reminder>' }]),
+      { type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'The release notes are ready: 12 changes.' }] } },
+    ]);
+    const prompt = sent.find((e) => e.uuid === 'r1:notifications');
+    assert.ok(prompt, 'the scheduled task is captured');
+    assert.equal(prompt.type, 'user');
+    assert.equal(prompt.isMeta, undefined);
+    assert.equal(prompt.message.content, 'Scheduled task: Check the release notes.');
+    assert.ok(sent.some((e) => e.uuid === 'a1'), 'the reply is captured');
+    assert.equal(sent.some((e) => e.uuid === 'n1'), false, 'the delivery notice is not captured');
+  });
+
+  test('a queued message names where it came from, and a background task\'s result stays out', async (t) => {
+    const sent = await capture(t, 'cloud-queued-message', [
+      { type: 'user', uuid: 'u1', origin: { kind: 'human' }, message: { content: 'Watch the changelog pull request.' } },
+      { type: 'assistant', uuid: 'a0', message: { content: [{ type: 'text', text: 'Watching it.' }] } },
+    ], [
+      notice('n1'),
+      readCall('c1'),
+      readResult('r1', [{ notification_id: 'x2', origin: 'github_webhook', content: 'Sam commented: please rename the button.' }]),
+      { type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'Renamed the button.' }] } },
+      { type: 'user', uuid: 'b1', origin: { kind: 'task-notification' }, message: { content: '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>' } },
+      { type: 'assistant', uuid: 'a2', message: { content: [{ type: 'text', text: 'The background check finished.' }] } },
+    ]);
+    assert.equal(sent.find((e) => e.uuid === 'r1:notifications').message.content, 'Notification (github_webhook): Sam commented: please rename the button.');
+    assert.ok(sent.some((e) => e.uuid === 'a1'));
+    assert.equal(sent.some((e) => e.uuid === 'b1' || e.uuid === 'a2'), false, 'a background task result is still left out');
+  });
+});
+
+describe('Claude Code project chat', () => {
+  const { getNamespace } = require('../plugin/hooks/lib/container-tag.js');
+
+  function withEnv(t, values) {
+    const saved = {};
+    for (const [name, value] of Object.entries(values)) {
+      saved[name] = process.env[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    t.after(() => {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+  }
+
+  function projectFiles(t, config) {
+    const dir = makeTempDir(t, 'project-files');
+    mkdirSync(join(dir, '.supermemory-claude'), { recursive: true });
+    writeFileSync(join(dir, '.supermemory-claude', 'config.json'), JSON.stringify(config));
+    return dir;
+  }
+
+  test('the project chat, with no repository, saves to the container named in the project files folder', (t) => {
+    const chatFolder = makeTempDir(t, 'project-chat');
+    withEnv(t, {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_PROJECTS_SESSION: '1',
+      SUPERMEMORY_PROJECT_FILES_DIR: projectFiles(t, { repoContainerTag: 'repo_docs_app__0123456789abcdef' }),
+      SUPERMEMORY_REPO_TAG: undefined,
+    });
+    assert.equal(getNamespace(chatFolder), 'repo_docs_app__0123456789abcdef');
+  });
+
+  test('a repository keeps its own container, and sessions outside a project ignore the project files folder', (t) => {
+    const files = projectFiles(t, { repoContainerTag: 'repo_docs_app__0123456789abcdef' });
+    withEnv(t, {
+      CLAUDE_CODE_REMOTE: 'true',
+      CLAUDE_CODE_PROJECTS_SESSION: '1',
+      SUPERMEMORY_PROJECT_FILES_DIR: files,
+      SUPERMEMORY_REPO_TAG: undefined,
+    });
+    const { repo } = makeRepo(t);
+    mkdirSync(join(repo, '.claude', '.supermemory-claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', '.supermemory-claude', 'config.json'), JSON.stringify({ repoContainerTag: 'repo_own__fedcba9876543210' }));
+    assert.equal(getNamespace(repo), 'repo_own__fedcba9876543210');
+
+    process.env.CLAUDE_CODE_PROJECTS_SESSION = '0';
+    assert.match(getNamespace(makeTempDir(t, 'plain-cloud')), /^repo_.*__[0-9a-f]{16}$/);
+    assert.notEqual(getNamespace(makeTempDir(t, 'plain-cloud-2')), 'repo_docs_app__0123456789abcdef');
   });
 });
