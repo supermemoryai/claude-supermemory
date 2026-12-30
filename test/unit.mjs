@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import http from 'node:http';
 import { basename, join } from 'node:path';
@@ -38,6 +41,7 @@ const {
   getEntriesSinceLastCapture,
   groupEntriesIntoTurns,
 } = require('../plugin/hooks/lib/transcript.js');
+const { readLines } = require('../plugin/hooks/lib/read-lines.js');
 const { scanOptions } = require('../plugin/hooks/lib/session-scope.js');
 
 function hash16(input) {
@@ -768,6 +772,74 @@ describe('v5 session capture', () => {
     assert.equal(saved.metadata.sm_session_offset, 0);
     assert.match(saved.content, /turn one question/);
     assert.match(saved.content, /turn two answer/);
+  });
+});
+
+// Sparse, so the file is huge in length but takes almost no disk space.
+function writeHugeTranscript(file, bytes) {
+  const line = (entry) => `${JSON.stringify(entry)}\n`;
+  const fd = openSync(file, 'w');
+  let position = writeSync(fd,
+    line({ type: 'user', uuid: 'u1', message: { content: 'An opening question from long ago.' } }) +
+    line({ type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: 'An old reply.' }] } }));
+  while (position < bytes) {
+    position += 16 * 1024 * 1024;
+    position += writeSync(fd, '\n', position);
+  }
+  writeSync(fd,
+    line({ type: 'user', uuid: 'u2', message: { content: 'Which release date did we settle on for the next deployment?' } }) +
+    line({ type: 'assistant', uuid: 'a2', message: { content: [{ type: 'text', text: 'We settled on 20 October for it.' }] } }),
+    position);
+  closeSync(fd);
+}
+
+describe('large transcripts', () => {
+  for (const [apiVersion, bytes, limit] of [
+    ['legacy', 0x20000000, 'the maximum string length'],
+    ['v5', 0x80000000, 'the maximum single read'],
+  ]) {
+    test(`${apiVersion} saves the latest turn of a session longer than ${limit}`, async (t) => {
+      const { repo, home } = makeRepo(t);
+      mkdirSync(join(home, '.supermemory-claude'), { recursive: true });
+      writeFileSync(join(home, '.supermemory-claude', 'credentials.json'),
+        JSON.stringify({ apiKey: 'sm_test_key_0123456789abcdef' }));
+      const transcript = join(makeTempDir(t, 'huge'), 'session.jsonl');
+      writeHugeTranscript(transcript, bytes);
+      const stub = await startStubServer(t, (record, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ id: 'doc_huge', status: 'queued' }));
+      });
+      const result = await runHook('capture.js',
+        { session_id: 'huge', cwd: repo, transcript_path: transcript,
+          last_assistant_message: 'We settled on 20 October for it.' },
+        { HOME: home, USERPROFILE: home, SUPERMEMORY_API_URL: stub.url,
+          SUPERMEMORY_API_VERSION: apiVersion });
+      assert.equal(result.code, 0);
+      assert.equal(stub.requests.length, 1, result.stderr);
+      assert.match(stub.requests[0].body, /Which release date did we settle on/);
+      assert.doesNotMatch(stub.requests[0].body, /An opening question from long ago/);
+    });
+  }
+
+  test('reads whole lines across chunk boundaries', (t) => {
+    const file = join(makeTempDir(t, 'lines'), 'lines.jsonl');
+    const text = 'first é line\n\nsecond 🙂 line\nunfinished';
+    writeFileSync(file, text);
+    const size = statSync(file).size;
+    const fd = openSync(file, 'r');
+    try {
+      for (let chunk = 1; chunk <= size + 1; chunk++) {
+        const lines = [...readLines(fd, size, chunk)];
+        assert.deepEqual(lines.map((line) => line.bytes.toString('utf8')),
+          ['first é line', '', 'second 🙂 line', 'unfinished']);
+        assert.deepEqual(lines.map((line) => line.complete), [true, true, true, false]);
+        for (const { bytes, start } of lines) {
+          assert.deepEqual(readFileSync(file).subarray(start, start + bytes.length), bytes);
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
   });
 });
 

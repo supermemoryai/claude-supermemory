@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash, randomUUID } = require('node:crypto');
+const { readLines } = require('./read-lines');
 const { atomicWriteJson } = require('./session-state');
 const { isHostNotificationEntry } = require('./session-scope');
 const {
@@ -204,20 +205,31 @@ function withOpeningMarker(entry, markedOpening) {
   };
 }
 
+// Keeps only the fields capture reads, so images and duplicated tool output from a long session do not pile up in memory.
+function slimEntry(entry) {
+  const { type, uuid, timestamp, isMeta, origin, message } = entry ?? {};
+  if (type !== 'user' && type !== 'assistant') return { type, uuid };
+  const content = Array.isArray(message?.content)
+    ? message.content.filter((block) => block?.type !== 'image')
+    : message?.content;
+  return { type, uuid, timestamp, isMeta, origin, message: { content } };
+}
+
 function parseTranscript(transcriptPath) {
   if (!fs.existsSync(transcriptPath)) {
     return [];
   }
 
-  const content = fs.readFileSync(transcriptPath, 'utf-8');
-  const lines = content.trim().split('\n');
   const entries = [];
-
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    try {
-      entries.push(JSON.parse(line));
-    } catch {}
+  const fd = fs.openSync(transcriptPath, 'r');
+  try {
+    for (const { bytes } of readLines(fd, fs.fstatSync(fd).size)) {
+      try {
+        entries.push(slimEntry(JSON.parse(bytes.toString('utf8'))));
+      } catch {}
+    }
+  } finally {
+    fs.closeSync(fd);
   }
 
   return entries;
