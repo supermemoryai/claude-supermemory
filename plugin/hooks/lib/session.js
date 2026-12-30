@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
+const { readLines } = require('./read-lines');
 const { atomicWriteJson } = require('./session-state');
 const { redactSecrets } = require('./redact');
 const { isHostNotificationEntry } = require('./session-scope');
@@ -69,19 +70,13 @@ function parseLine(line) {
 
 // Without a cursor, start after the legacy UUID tracker, or at the latest turn, so pre-install history is never uploaded.
 function bootstrapOffset(fd, size, sessionId) {
-  if (size === 0) return 0;
-  const buf = Buffer.alloc(size);
-  fs.readSync(fd, buf, 0, size, 0);
   const lastUuid = getLastCapturedUuid(sessionId);
   let latestTurn = 0;
-  let start = 0;
-  while (start < size) {
-    const newline = buf.indexOf(0x0a, start);
-    if (newline === -1) break;
-    const entry = parseLine(buf.subarray(start, newline).toString('utf8'));
-    if (lastUuid && entry?.uuid === lastUuid) return newline + 1;
+  for (const { bytes, start, complete } of readLines(fd, size)) {
+    if (!complete) break;
+    const entry = parseLine(bytes);
+    if (lastUuid && entry?.uuid === lastUuid) return start + bytes.length + 1;
     if (startsTurn(entry)) latestTurn = start;
-    start = newline + 1;
   }
   return latestTurn;
 }
